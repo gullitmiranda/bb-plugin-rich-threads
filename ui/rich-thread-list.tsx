@@ -32,6 +32,14 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useLocalState } from "@/lib/persistent-state";
 import { startOfDay } from "@/lib/relative-time";
@@ -235,6 +243,9 @@ export function RichThreadList({
   const [search, setSearch] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [modHeld, setModHeld] = useState(false);
+  const [sectionDialogOpen, setSectionDialogOpen] = useState(false);
+  const [newSectionName, setNewSectionName] = useState("");
+  const [creatingSection, setCreatingSection] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
@@ -363,7 +374,13 @@ export function RichThreadList({
       thread.id === activeThreadId || activeAncestors.has(thread.id);
 
     const pinned = roots.filter((t) => t.isPinned);
-    const unpinned = roots.filter((t) => !t.isPinned);
+    // Grouping by section is a filing view: a pinned thread stays inside its
+    // section instead of being pulled up into Pinned, so one thread can be
+    // both pinned and filed. Its row draws a pin glyph.
+    const keepPinnedInGroups = grouping === "section";
+    const unpinned = keepPinnedInGroups
+      ? roots
+      : roots.filter((t) => !t.isPinned);
 
     type Group = { key: string; title: string; threads: PluginSidebarThread[]; compose: (() => void) | null };
     const groups: Group[] = [];
@@ -480,7 +497,7 @@ export function RichThreadList({
       for (const thread of sorted) appendThread(thread);
     };
 
-    if (pinned.length > 0) {
+    if (pinned.length > 0 && !keepPinnedInGroups) {
       appendGroup({
         key: "pinned",
         title: "Pinned",
@@ -530,6 +547,24 @@ export function RichThreadList({
   const moveSection = (threadId: string, sectionId: string | null) => {
     void sdk.threads.update({ threadId, sectionId });
   };
+
+  async function createSection() {
+    const name = newSectionName.trim();
+    if (!name || creatingSection) return;
+    setCreatingSection(true);
+    try {
+      await sdk.threadSections.create({ name });
+      setNewSectionName("");
+      setSectionDialogOpen(false);
+      // Show the new section right away, so creating one from any grouping
+      // lands somewhere visible instead of an empty promise.
+      setGrouping("section");
+    } catch {
+      // Leave the dialog open so the name can be retried.
+    } finally {
+      setCreatingSection(false);
+    }
+  }
 
   const markAllRead = () => {
     void Promise.all(
@@ -670,6 +705,16 @@ export function RichThreadList({
               </DropdownMenuCheckboxItem>
 
               <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => {
+                  setNewSectionName("");
+                  setSectionDialogOpen(true);
+                }}
+              >
+                <Icon name="FolderPlus" className="h-3.5 w-3.5" />
+                New section…
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
               <DropdownMenuItem onSelect={markAllRead}>
                 <Icon name="CircleCheck" className="h-3.5 w-3.5" />
                 Mark All as Read
@@ -678,8 +723,7 @@ export function RichThreadList({
           </DropdownMenu>
         </div>
 
-        <div className="px-1.5">
-          {sidebar.status === "loading" && visible.length === 0 ? (
+        <div className="px-1.5">          {sidebar.status === "loading" && visible.length === 0 ? (
             <p className="px-2 py-6 text-center text-xs text-muted-foreground">
               Loading threads…
             </p>
@@ -725,6 +769,9 @@ export function RichThreadList({
                         active={row.thread.id === activeThreadId}
                         nowMs={nowMs}
                         modHeld={modHeld}
+                        showPinIndicator={
+                          grouping === "section" && row.thread.isPinned
+                        }
                         display={{
                           providerIcon: showProviderIcon,
                           time: showTime,
@@ -758,6 +805,46 @@ export function RichThreadList({
             </button>
           ) : null}
         </div>
+
+        <Dialog open={sectionDialogOpen} onOpenChange={setSectionDialogOpen}>
+          <DialogContent className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>New section</DialogTitle>
+            </DialogHeader>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void createSection();
+              }}
+              className="flex flex-col gap-3"
+            >
+              <input
+                autoFocus
+                value={newSectionName}
+                onChange={(event) => setNewSectionName(event.target.value)}
+                placeholder="Section name"
+                aria-label="Section name"
+                spellCheck={false}
+                className="h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              />
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setSectionDialogOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={!newSectionName.trim() || creatingSection}
+                >
+                  {creatingSection ? "Creating…" : "Create"}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
       </div>
     </TooltipProvider>
   );

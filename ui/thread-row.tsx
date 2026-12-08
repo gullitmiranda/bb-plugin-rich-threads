@@ -49,6 +49,8 @@ export interface ThreadRowProps {
   nowMs: number;
   /** Whether the app command modifier (⌘/Ctrl) is currently held. */
   modHeld: boolean;
+  /** Draws a pin glyph, for a pinned row shown inside its own group. */
+  showPinIndicator: boolean;
   display: RowDisplayPrefs;
   /** Visible child threads, sorted for display (empty when none). */
   childThreads: readonly PluginSidebarThread[];
@@ -101,6 +103,7 @@ function ThreadRowImpl({
   active,
   nowMs,
   modHeld,
+  showPinIndicator,
   display,
   childThreads,
   childrenCollapsed,
@@ -217,6 +220,16 @@ function ThreadRowImpl({
         <span className="min-w-0 flex-1 truncate text-sm leading-5 text-foreground">
           <ThreadTitle threadId={thread.id} />
         </span>
+        {showPinIndicator ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="inline-flex shrink-0 items-center text-muted-foreground">
+                <Icon name="Pin" className="h-3 w-3" />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>Pinned</TooltipContent>
+          </Tooltip>
+        ) : null}
         {childrenCollapsed && childThreads.length > 0 ? (
           <span className="shrink-0 rounded bg-muted px-1 text-[10px] leading-4 text-muted-foreground">
             +{childThreads.length}

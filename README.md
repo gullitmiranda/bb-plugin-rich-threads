@@ -22,12 +22,30 @@ Above the rows:
 
 - A **filter box** that matches title, branch, and project name.
 - **Grouping** menu: Updated (Today / Last 7 days / Last 30 days / Older),
-  Project, or Section. `Pinned` always comes first.
+  Attention (Needs you / Waiting / Working / Idle), Project, Section, or
+  Machine. `Pinned` always comes first, except under Section and Attention,
+  where a pinned thread stays in its own bucket with a pin glyph so it can be
+  filed or parked and pinned at once.
 - **Filters** menu: show archived, unread only, has pull request.
 
 Group headers collapse (state persists per window) and show a count plus
 unread/working indicators. Child threads nest under their parents. Rows are
 virtualized, so large thread counts stay smooth.
+
+**Attention grouping** separates what is blocked on you from what is parked on
+someone else, using the bundled GitHub PR Status plugin's `attention` value:
+
+- **Needs you** — the agent is waiting on an approval or answer, or the pull
+  request needs your action (`changes_requested`, `checks_failed`,
+  `conflicts`, `ready_to_merge`).
+- **Waiting** — parked on a third party: `review_requested` (awaiting review),
+  `checks_pending`, `queued` (merge queue), `blocked`.
+- **Working** — running right now.
+- **Idle** — everything else.
+
+Pull requests load for every environment while this grouping or the "Has pull
+request" filter is on, in one batched request per machine; the plugin answers
+from what it has and refreshes in the background.
 
 ## How it works
 

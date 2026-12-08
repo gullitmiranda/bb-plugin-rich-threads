@@ -45,15 +45,44 @@ import { useLocalState } from "@/lib/persistent-state";
 import { startOfDay } from "@/lib/relative-time";
 import { ThreadRow } from "./thread-row";
 
-type Grouping = "updated" | "project" | "section" | "machine";
+type Grouping = "updated" | "project" | "section" | "machine" | "attention";
 type Ordering = "updated" | "status";
 
 const GROUPINGS: { value: Grouping; label: string; icon: string }[] = [
   { value: "updated", label: "Updated", icon: "Clock" },
+  { value: "attention", label: "Attention", icon: "Target" },
   { value: "project", label: "Project", icon: "Folder" },
   { value: "section", label: "Section", icon: "ListTodo" },
   { value: "machine", label: "Machine", icon: "Laptop" },
 ];
+
+/**
+ * Attention buckets, in display order. "Needs you" is work blocked on the
+ * user; "Waiting" is parked on someone else (a reviewer, CI, the merge
+ * queue); "Working" is running right now; everything else is idle.
+ */
+const ATTENTION_BUCKETS: { key: string; title: string }[] = [
+  { key: "needs-you", title: "Needs you" },
+  { key: "waiting", title: "Waiting" },
+  { key: "working", title: "Working" },
+  { key: "idle", title: "Idle" },
+];
+
+/** PR attention values that are blocked on the user. */
+const PR_NEEDS_ACTION = new Set([
+  "changes_requested",
+  "checks_failed",
+  "conflicts",
+  "ready_to_merge",
+]);
+
+/** PR attention values parked on a third party. */
+const PR_WAITING = new Set([
+  "review_requested",
+  "checks_pending",
+  "queued",
+  "blocked",
+]);
 
 const ORDERINGS: { value: Ordering; label: string; icon: string }[] = [
   { value: "updated", label: "Updated", icon: "Clock" },
@@ -103,6 +132,19 @@ function isBusy(thread: PluginSidebarThread): boolean {
     thread.status === "active" ||
     thread.status === "stopping"
   );
+}
+
+/** The attention bucket a thread belongs to, given its pull request state. */
+function attentionBucketOf(
+  thread: PluginSidebarThread,
+  prAttention: string | null,
+): string {
+  // Running work outranks everything: a busy thread is not parked.
+  if (isBusy(thread)) return "working";
+  if (thread.hasPendingInteraction) return "needs-you";
+  if (prAttention && PR_NEEDS_ACTION.has(prAttention)) return "needs-you";
+  if (prAttention && PR_WAITING.has(prAttention)) return "waiting";
+  return "idle";
 }
 
 /** Most recent attention first. */
@@ -172,7 +214,8 @@ export function RichThreadList({
         raw === "updated" ||
         raw === "project" ||
         raw === "section" ||
-        raw === "machine"
+        raw === "machine" ||
+        raw === "attention"
           ? raw
           : null,
     },
@@ -294,21 +337,31 @@ export function RichThreadList({
 
   const query = search.trim().toLowerCase();
 
-  // Pull requests, only while the PR filter is on.
+  // Pull requests back both the "Has pull request" filter and Attention
+  // grouping. The plugin answers from what it already has, and one batched
+  // request per machine refreshes stale rows in the background.
+  const needsPullRequests = prOnly || grouping === "attention";
   const environmentIds = useMemo(() => {
     const ids = new Set<string>();
     for (const thread of threads) {
       const id = thread.environment?.id;
       if (id) ids.add(id);
     }
-    return [...ids];
+    // The keyed read accepts at most 200 keys per call.
+    return [...ids].slice(0, 200);
   }, [threads]);
   const { data: pullRequests } = experimental_useRpcKeyedQuery({
     pluginId: "bb--github-pr-status",
     contract: githubPrStatus,
     method: "pullRequests",
-    keys: prOnly ? environmentIds : [],
+    keys: needsPullRequests ? environmentIds : [],
   });
+  const prAttentionOf = (thread: PluginSidebarThread): string | null => {
+    const id = thread.environment?.id;
+    if (!id) return null;
+    const row = pullRequests?.[id];
+    return row?.outcome === "available" ? row.pullRequest.attention : null;
+  };
   const hasPullRequest = (thread: PluginSidebarThread): boolean => {
     const id = thread.environment?.id;
     if (!id) return false;
@@ -374,10 +427,11 @@ export function RichThreadList({
       thread.id === activeThreadId || activeAncestors.has(thread.id);
 
     const pinned = roots.filter((t) => t.isPinned);
-    // Grouping by section is a filing view: a pinned thread stays inside its
-    // section instead of being pulled up into Pinned, so one thread can be
-    // both pinned and filed. Its row draws a pin glyph.
-    const keepPinnedInGroups = grouping === "section";
+    // Section and Attention are filing/state views: a pinned thread stays in
+    // its own bucket instead of being pulled up into Pinned, so one thread can
+    // be pinned and filed (or pinned and parked) at once. Its row draws a pin
+    // glyph.
+    const keepPinnedInGroups = grouping === "section" || grouping === "attention";
     const unpinned = keepPinnedInGroups
       ? roots
       : roots.filter((t) => !t.isPinned);
@@ -417,6 +471,11 @@ export function RichThreadList({
           compose: null,
         };
       }
+      if (grouping === "attention") {
+        const bucket = attentionBucketOf(thread, prAttentionOf(thread));
+        const meta = ATTENTION_BUCKETS.find((b) => b.key === bucket)!;
+        return { key: `attention:${bucket}`, title: meta.title, compose: null };
+      }
       const bucket = TIME_BUCKETS.find((b) =>
         b.within(thread.latestAttentionAt),
       )!;
@@ -451,13 +510,19 @@ export function RichThreadList({
 
     for (const thread of unpinned) pushThread(thread);
 
-    // Order groups: time buckets are fixed; other groupings follow their
-    // most recent thread's attention.
+    // Order groups: time buckets and attention buckets are fixed; other
+    // groupings follow their most recent thread's attention.
     if (grouping === "updated") {
       groups.sort(
         (a, b) =>
           TIME_BUCKETS.findIndex((bucket) => `time:${bucket.key}` === a.key) -
           TIME_BUCKETS.findIndex((bucket) => `time:${bucket.key}` === b.key),
+      );
+    } else if (grouping === "attention") {
+      groups.sort(
+        (a, b) =>
+          ATTENTION_BUCKETS.findIndex((bucket) => `attention:${bucket.key}` === a.key) -
+          ATTENTION_BUCKETS.findIndex((bucket) => `attention:${bucket.key}` === b.key),
       );
     } else {
       groups.sort((a, b) => {
@@ -515,7 +580,7 @@ export function RichThreadList({
     }
     return rows;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sidebar.status, sidebar.sections, visible, grouping, projects, collapsedGroups, collapsedParents, draftIds, byOrder, navigate, activeThreadId]);
+  }, [sidebar.status, sidebar.sections, visible, grouping, projects, collapsedGroups, collapsedParents, draftIds, byOrder, navigate, activeThreadId, pullRequests]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -770,7 +835,9 @@ export function RichThreadList({
                         nowMs={nowMs}
                         modHeld={modHeld}
                         showPinIndicator={
-                          grouping === "section" && row.thread.isPinned
+                          (grouping === "section" ||
+                            grouping === "attention") &&
+                          row.thread.isPinned
                         }
                         display={{
                           providerIcon: showProviderIcon,

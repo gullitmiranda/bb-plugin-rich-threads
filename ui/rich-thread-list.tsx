@@ -54,7 +54,14 @@ const ORDERINGS: { value: Ordering; label: string; icon: string }[] = [
 
 type Row =
   | { kind: "group"; key: string; title: string; threads: PluginSidebarThread[]; compose: (() => void) | null }
-  | { kind: "thread"; thread: PluginSidebarThread; depth: number };
+  | {
+      kind: "thread";
+      thread: PluginSidebarThread;
+      depth: number;
+      childThreads: readonly PluginSidebarThread[];
+      childrenCollapsed: boolean;
+      childrenHaveDrafts: boolean;
+    };
 
 // The part of the bundled GitHub PR Status plugin's contract this list reads
 // (see bb's plugin reference "Pull requests on a row").
@@ -214,6 +221,17 @@ export function RichThreadList({
           : null,
     },
   );
+  const [collapsedParents, setCollapsedParents] = useLocalState<string[]>(
+    "collapsedParents",
+    [],
+    {
+      pluginId,
+      parse: (raw) =>
+        Array.isArray(raw) && raw.every((k) => typeof k === "string")
+          ? raw
+          : null,
+    },
+  );
   const [search, setSearch] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [modHeld, setModHeld] = useState(false);
@@ -331,6 +349,19 @@ export function RichThreadList({
       }
     }
 
+    // The open thread's ancestors: groups and parents that contain the active
+    // thread stay revealed in this window even when marked collapsed.
+    const activeAncestors = new Set<string>();
+    if (activeThreadId) {
+      let parent = byId.get(activeThreadId)?.parentThreadId ?? null;
+      while (parent && byId.has(parent)) {
+        activeAncestors.add(parent);
+        parent = byId.get(parent)!.parentThreadId;
+      }
+    }
+    const containsActive = (thread: PluginSidebarThread): boolean =>
+      thread.id === activeThreadId || activeAncestors.has(thread.id);
+
     const pinned = roots.filter((t) => t.isPinned);
     const unpinned = roots.filter((t) => !t.isPinned);
 
@@ -422,15 +453,29 @@ export function RichThreadList({
     const rows: Row[] = [];
     const appendGroup = (group: Group) => {
       const { key, title, compose } = group;
-      const collapsed = collapsedGroups.includes(key);
+      const collapsed =
+        collapsedGroups.includes(key) &&
+        !group.threads.some(containsActive);
       rows.push({ kind: "group", key, title, threads: group.threads, compose });
       if (collapsed) return;
       const sorted = [...group.threads].sort(byOrder);
       const appendThread = (thread: PluginSidebarThread) => {
-        rows.push({ kind: "thread", thread, depth: depthOf(thread) });
-        for (const child of (childrenOf.get(thread.id) ?? []).sort(byOrder)) {
-          appendThread(child);
-        }
+        const childThreads = (childrenOf.get(thread.id) ?? []).sort(byOrder);
+        const childrenCollapsed =
+          childThreads.length > 0 &&
+          collapsedParents.includes(thread.id) &&
+          !childThreads.some(containsActive) &&
+          thread.id !== activeThreadId;
+        rows.push({
+          kind: "thread",
+          thread,
+          depth: depthOf(thread),
+          childThreads,
+          childrenCollapsed,
+          childrenHaveDrafts: childThreads.some((child) => draftIds.has(child.id)),
+        });
+        if (childrenCollapsed) return;
+        for (const child of childThreads) appendThread(child);
       };
       for (const thread of sorted) appendThread(thread);
     };
@@ -453,7 +498,7 @@ export function RichThreadList({
     }
     return rows;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sidebar.status, sidebar.sections, visible, grouping, projects, collapsedGroups, byOrder, navigate]);
+  }, [sidebar.status, sidebar.sections, visible, grouping, projects, collapsedGroups, collapsedParents, draftIds, byOrder, navigate, activeThreadId]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -472,6 +517,18 @@ export function RichThreadList({
         ? previous.filter((k) => k !== key)
         : [...previous, key],
     );
+  };
+
+  const toggleChildren = (threadId: string) => {
+    setCollapsedParents((previous) =>
+      previous.includes(threadId)
+        ? previous.filter((k) => k !== threadId)
+        : [...previous, threadId],
+    );
+  };
+
+  const moveSection = (threadId: string, sectionId: string | null) => {
+    void sdk.threads.update({ threadId, sectionId });
   };
 
   const markAllRead = () => {
@@ -675,7 +732,13 @@ export function RichThreadList({
                           machine: showMachine,
                           badges: showBadges,
                         }}
+                        childThreads={row.childThreads}
+                        childrenCollapsed={row.childrenCollapsed}
+                        childrenHaveDrafts={row.childrenHaveDrafts}
+                        sections={sidebar.sections}
                         onNavigate={onNavigate}
+                        onToggleChildren={toggleChildren}
+                        onMoveSection={moveSection}
                       />
                     )}
                   </div>

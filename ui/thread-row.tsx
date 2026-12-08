@@ -16,6 +16,13 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { formatRelativeTime } from "@/lib/relative-time";
@@ -43,7 +50,17 @@ export interface ThreadRowProps {
   /** Whether the app command modifier (⌘/Ctrl) is currently held. */
   modHeld: boolean;
   display: RowDisplayPrefs;
+  /** Visible child threads, sorted for display (empty when none). */
+  childThreads: readonly PluginSidebarThread[];
+  /** Whether this parent's children are collapsed. */
+  childrenCollapsed: boolean;
+  /** Whether any hidden child holds an unsent composer draft. */
+  childrenHaveDrafts: boolean;
+  /** Sections available for the move-to-section action (empty hides it). */
+  sections: readonly { id: string; name: string }[];
   onNavigate: () => void;
+  onToggleChildren: (threadId: string) => void;
+  onMoveSection: (threadId: string, sectionId: string | null) => void;
 }
 
 function QuickAction({
@@ -85,7 +102,13 @@ function ThreadRowImpl({
   nowMs,
   modHeld,
   display,
+  childThreads,
+  childrenCollapsed,
+  childrenHaveDrafts,
+  sections,
   onNavigate,
+  onToggleChildren,
+  onMoveSection,
 }: ThreadRowProps) {
   const sdk = useSdk();
   const { splitProps } = experimental_useSidebarThreadSplit(thread.id);
@@ -94,10 +117,12 @@ function ThreadRowImpl({
   const shortcut = useSidebarThreadShortcut(thread.id);
   const threadRequests = experimental_useThreadRequests();
 
+  const hiddenChildren = childrenCollapsed ? childThreads : [];
   const status = resolveThreadStatus({
     thread,
-    hiddenThreads: [],
-    hasUnsubmittedDraft: draft.hasUnsubmittedDraft,
+    hiddenThreads: hiddenChildren,
+    hasUnsubmittedDraft:
+      draft.hasUnsubmittedDraft || (childrenCollapsed && childrenHaveDrafts),
     rowStatus,
   });
 
@@ -128,6 +153,7 @@ function ThreadRowImpl({
   const branch = thread.environment?.branchName ?? null;
   const isWorktree = thread.environment?.isWorktree === true;
   const hostName = thread.host?.name ?? null;
+  const hasChildren = childThreads.length > 0;
 
   const rowContent = editing ? (
     <div className="flex min-w-0 items-center gap-1.5 px-1 py-1.5">
@@ -151,6 +177,7 @@ function ThreadRowImpl({
       data-sidebar-thread-shortcut-target=""
       data-sidebar-thread-id={thread.id}
       aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
+      aria-expanded={hasChildren ? !childrenCollapsed : undefined}
       {...splitProps}
       onClick={() => onNavigate()}
       className={cn(
@@ -162,6 +189,24 @@ function ThreadRowImpl({
       style={depth > 0 ? { marginLeft: depth * 16 } : undefined}
     >
       <span className="flex min-w-0 items-center gap-1.5">
+        {hasChildren ? (
+          <button
+            type="button"
+            aria-label={childrenCollapsed ? "Expand" : "Collapse"}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onToggleChildren(thread.id);
+            }}
+            className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <Icon
+              name={childrenCollapsed ? "ChevronRight" : "ChevronDown"}
+              className="h-3 w-3"
+            />
+          </button>
+        ) : null}
         {display.providerIcon ? (
           <ProviderIcon
             providerKind="agent"
@@ -172,6 +217,11 @@ function ThreadRowImpl({
         <span className="min-w-0 flex-1 truncate text-sm leading-5 text-foreground">
           <ThreadTitle threadId={thread.id} />
         </span>
+        {childrenCollapsed && childThreads.length > 0 ? (
+          <span className="shrink-0 rounded bg-muted px-1 text-[10px] leading-4 text-muted-foreground">
+            +{childThreads.length}
+          </span>
+        ) : null}
         {shortcut ? (
           <span
             className={cn(
@@ -219,6 +269,43 @@ function ThreadRowImpl({
               label="Archive"
               onClick={() => void threadRequests.requestArchive([thread.id])}
             />
+            {sections.length > 0 ? (
+              <DropdownMenu>
+                <Tooltip>
+                  <DropdownMenuTrigger
+                    aria-label="Move to section"
+                    className={cn(QUICK_ACTION, "border-0 bg-transparent p-0")}
+                    onPointerDown={(event) => event.stopPropagation()}
+                  >
+                    <Icon name="MoveTo" className="h-3.5 w-3.5" />
+                  </DropdownMenuTrigger>
+                  <TooltipContent>Move to section</TooltipContent>
+                </Tooltip>
+                <DropdownMenuContent align="end" side="bottom">
+                  {thread.sectionId ? (
+                    <DropdownMenuItem
+                      onSelect={() => onMoveSection(thread.id, null)}
+                    >
+                      <Icon name="X" className="h-3.5 w-3.5" />
+                      No section
+                    </DropdownMenuItem>
+                  ) : null}
+                  {thread.sectionId ? <DropdownMenuSeparator /> : null}
+                  {sections.map((section) => (
+                    <DropdownMenuItem
+                      key={section.id}
+                      onSelect={() => onMoveSection(thread.id, section.id)}
+                    >
+                      <Icon name="ListTodo" className="h-3.5 w-3.5" />
+                      <span className="min-w-0 truncate">{section.name}</span>
+                      {thread.sectionId === section.id ? (
+                        <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
+                      ) : null}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
             <Tooltip>
               <ThreadActionsMenu
                 thread={thread}

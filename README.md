@@ -22,30 +22,40 @@ Above the rows:
 
 - A **filter box** that matches title, branch, and project name.
 - **Grouping** menu: Updated (Today / Last 7 days / Last 30 days / Older),
-  Attention (Needs you / Waiting / Working / Idle), Project, Section, or
-  Machine. `Pinned` always comes first, except under Section and Attention,
-  where a pinned thread stays in its own bucket with a pin glyph so it can be
-  filed or parked and pinned at once.
+  Attention (Needs you / Review / Working / Waiting / Idle), Project, Section,
+  or Machine.
+- A **Pinned** group always sits above the list as a shortcut. It never removes
+  threads from the groups below, so a pinned thread still shows up in its own
+  project, section, bucket, or machine, and a pinned child thread is listed
+  there too. The Pinned copy shows the thread's section, since it is far from
+  the group the thread lives in.
 - **Filters** menu: show archived, unread only, has pull request.
 
 Group headers collapse (state persists per window) and show a count plus
-unread/working indicators. Child threads nest under their parents. Rows are
-virtualized, so large thread counts stay smooth.
+unread/working indicators, counting nested threads too. A thread nests under
+its parent only when both land in the same group; otherwise it becomes a root
+of its own group, so a running child is never hidden inside an idle parent's
+bucket. Rows are virtualized, and the list scrolls the open thread into view so
+the host's next/previous and ⌘N shortcuts reach it.
 
 **Attention grouping** separates what is blocked on you from what is parked on
-someone else, using the bundled GitHub PR Status plugin's `attention` value:
+someone else, using the bundled GitHub PR Status plugin's `attention` value.
+The first match wins:
 
-- **Needs you** — the agent is waiting on an approval or answer, or the pull
-  request needs your action (`changes_requested`, `checks_failed`,
-  `conflicts`, `ready_to_merge`).
+- **Needs you** — the agent is waiting on an approval or answer, the thread
+  failed, a queued message failed to send, or the pull request needs your
+  action (`changes_requested`, `checks_failed`, `conflicts`,
+  `ready_to_merge`).
+- **Review** — a result you have not read yet (unread).
+- **Working** — running right now.
 - **Waiting** — parked on a third party: `review_requested` (awaiting review),
   `checks_pending`, `queued` (merge queue), `blocked`.
-- **Working** — running right now.
 - **Idle** — everything else.
 
-Pull requests load for every environment while this grouping or the "Has pull
-request" filter is on, in one batched request per machine; the plugin answers
-from what it has and refreshes in the background.
+Running work outranks parked states, so a busy thread is never listed as
+waiting or idle. Pull requests load for every environment while this grouping
+or the "Has pull request" filter is on, in one batched request per machine; the
+plugin answers from what it has and refreshes in the background.
 
 ## How it works
 

@@ -5,17 +5,22 @@ thread title plus project, branch, PR badge, and relative time.
 
 ## What you get
 
-- Two-line thread rows: title with provider icon and relative time on the
-  first line; project · branch (worktree mark) · host and the GitHub PR badge
-  on the second.
-- Quick actions on hover: pin, mark read/unread, archive, and bb's full thread
-  menu (with inline rename). Right-click opens bb's context menu.
-- Grouping by Updated (Today / Last 7 days / Last 30 days / Older), Project,
-  or Section, with Pinned always on top; collapsible group headers with count
-  and unread/working indicators.
+- Two-line thread rows: title with provider icon, pin and archive marks, and
+  relative time on the first line; project · branch (worktree mark) · machine
+  and the GitHub PR badge on the second.
+- Quick actions on hover: pin, mark read/unread, archive, move to section, and
+  bb's full thread menu (with inline rename). Right-click opens bb's context
+  menu. Touch devices get no hidden hit targets.
+- A **Pinned** group above the list that mirrors pinned threads without
+  removing them from the groups below, so pinning never hides where a thread
+  lives.
+- Grouping by Updated (Today / Last 7 days / Last 30 days / Older), Attention
+  (Needs you / Review / Working / Waiting / Idle), Project, Section, or
+  Machine, with collapsible headers that count nested threads.
 - Filters: a search box (title, branch, project), unread only, has pull
-  request, and show archived.
-- Virtualized rows, so long histories stay smooth.
+  request, and show archived. Plus New section and Mark All as Read.
+- Virtualized rows, and the open thread is scrolled into view so bb's
+  next/previous shortcuts keep working across a long list.
 
 ## How it works
 

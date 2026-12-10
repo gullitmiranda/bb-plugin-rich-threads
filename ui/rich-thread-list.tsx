@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   experimental_resolveThreadStatus as resolveThreadStatus,
   experimental_ThreadStatusGlyph as ThreadStatusGlyph,
   experimental_usePluginId,
+  experimental_useProviders,
   experimental_useRpcKeyedQuery,
   experimental_useSidebarThreads,
   useBbNavigate,
@@ -27,12 +28,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import {
   Dialog,
   DialogContent,
   DialogFooter,
@@ -44,8 +39,9 @@ import { cn } from "@/lib/utils";
 import { useLocalState } from "@/lib/persistent-state";
 import { startOfDay } from "@/lib/relative-time";
 import { ThreadRow } from "./thread-row";
+import type { ProviderRecord } from "./thread-row";
 
-type Grouping = "updated" | "project" | "section" | "machine" | "attention";
+type Grouping = "updated" | "attention" | "project" | "section" | "machine";
 type Ordering = "updated" | "status";
 
 const GROUPINGS: { value: Grouping; label: string; icon: string }[] = [
@@ -56,19 +52,25 @@ const GROUPINGS: { value: Grouping; label: string; icon: string }[] = [
   { value: "machine", label: "Machine", icon: "Laptop" },
 ];
 
+const ORDERINGS: { value: Ordering; label: string; icon: string }[] = [
+  { value: "updated", label: "Updated", icon: "Clock" },
+  { value: "status", label: "Status", icon: "Play" },
+];
+
 /**
- * Attention buckets, in display order. "Needs you" is work blocked on the
- * user; "Waiting" is parked on someone else (a reviewer, CI, the merge
- * queue); "Working" is running right now; everything else is idle.
+ * Attention buckets in display order. "Needs you" is work blocked on the user,
+ * "Review" is a result the user has not read yet, "Working" is live, "Waiting"
+ * is parked on someone else, and everything else is idle.
  */
 const ATTENTION_BUCKETS: { key: string; title: string }[] = [
   { key: "needs-you", title: "Needs you" },
-  { key: "waiting", title: "Waiting" },
+  { key: "review", title: "Review" },
   { key: "working", title: "Working" },
+  { key: "waiting", title: "Waiting" },
   { key: "idle", title: "Idle" },
 ];
 
-/** PR attention values that are blocked on the user. */
+/** Pull request attention values that are blocked on the user. */
 const PR_NEEDS_ACTION = new Set([
   "changes_requested",
   "checks_failed",
@@ -76,7 +78,7 @@ const PR_NEEDS_ACTION = new Set([
   "ready_to_merge",
 ]);
 
-/** PR attention values parked on a third party. */
+/** Pull request attention values parked on a third party. */
 const PR_WAITING = new Set([
   "review_requested",
   "checks_pending",
@@ -84,13 +86,38 @@ const PR_WAITING = new Set([
   "blocked",
 ]);
 
-const ORDERINGS: { value: Ordering; label: string; icon: string }[] = [
-  { value: "updated", label: "Updated", icon: "Clock" },
-  { value: "status", label: "Status", icon: "Play" },
+const TIME_BUCKETS: { key: string; title: string; within: (ms: number) => boolean }[] = [
+  { key: "today", title: "Today", within: (ms) => ms >= startOfDayMs() },
+  { key: "week", title: "Last 7 days", within: (ms) => ms >= startOfDayMs() - 6 * 86_400_000 },
+  { key: "month", title: "Last 30 days", within: (ms) => ms >= startOfDayMs() - 29 * 86_400_000 },
+  { key: "older", title: "Older", within: () => true },
 ];
 
+const UNSECTIONED_KEY = "section:none";
+const PINNED_KEY = "pinned";
+
+let startOfDayCache = 0;
+let startOfDayStamp = 0;
+function startOfDayMs(): number {
+  const now = Date.now();
+  if (now - startOfDayStamp > 60_000) {
+    startOfDayCache = startOfDay(now);
+    startOfDayStamp = now;
+  }
+  return startOfDayCache;
+}
+
+interface Group {
+  key: string;
+  title: string;
+  /** A `+` on the header files a new thread under this group. */
+  compose: (() => void) | null;
+  /** Threads in this group, including nested ones. */
+  threads: PluginSidebarThread[];
+}
+
 type Row =
-  | { kind: "group"; key: string; title: string; threads: PluginSidebarThread[]; compose: (() => void) | null }
+  | { kind: "group"; key: string; title: string; threads: PluginSidebarThread[]; compose: (() => void) | null; collapsed: boolean; pinnedMirror: boolean }
   | {
       kind: "thread";
       thread: PluginSidebarThread;
@@ -98,10 +125,12 @@ type Row =
       childThreads: readonly PluginSidebarThread[];
       childrenCollapsed: boolean;
       childrenHaveDrafts: boolean;
+      mirror: boolean;
     };
 
-// The part of the bundled GitHub PR Status plugin's contract this list reads
-// (see bb's plugin reference "Pull requests on a row").
+// The part of the bundled GitHub PR Status plugin's contract this list reads.
+// `attention` is typed as the full enum so a typo in a set above is a compile
+// error; an unknown value from a newer plugin degrades to "none" at read time.
 const githubPrStatus = defineRpcContract({
   pullRequests: {
     input: z.object({ keys: z.array(z.string()) }),
@@ -115,7 +144,22 @@ const githubPrStatus = defineRpcContract({
             title: z.string(),
             url: z.string(),
             state: z.enum(["draft", "open", "merged", "closed"]),
-            attention: z.string(),
+            attention: z
+              .enum([
+                "checks_failed",
+                "checks_pending",
+                "changes_requested",
+                "review_requested",
+                "conflicts",
+                "blocked",
+                "draft",
+                "queued",
+                "ready_to_merge",
+                "merged",
+                "closed",
+                "none",
+              ])
+              .catch("none"),
             checks: z.object({ state: z.string() }),
           }),
         }),
@@ -134,29 +178,62 @@ function isBusy(thread: PluginSidebarThread): boolean {
   );
 }
 
-/** The attention bucket a thread belongs to, given its pull request state. */
+/** Native "Updated" key: the later of attention and the last status change. */
+function updatedKey(thread: PluginSidebarThread): number {
+  return Math.max(thread.latestAttentionAt, thread.experimental_statusChangedAt);
+}
+
+/** Running threads first, then the most recently touched. */
+function byUpdated(a: PluginSidebarThread, b: PluginSidebarThread): number {
+  const busy = Number(isBusy(b)) - Number(isBusy(a));
+  if (busy !== 0) return busy;
+  return updatedKey(b) - updatedKey(a);
+}
+
+/** Running threads first, then whatever is blocked on the user. */
+function byStatus(a: PluginSidebarThread, b: PluginSidebarThread): number {
+  const busy = Number(isBusy(b)) - Number(isBusy(a));
+  if (busy !== 0) return busy;
+  const blocked = Number(needsUser(b)) - Number(needsUser(a));
+  if (blocked !== 0) return blocked;
+  return b.latestAttentionAt - a.latestAttentionAt;
+}
+
+function needsUser(thread: PluginSidebarThread): boolean {
+  return (
+    thread.hasPendingInteraction ||
+    thread.status === "error" ||
+    thread.queuedWork === "failed"
+  );
+}
+
+/**
+ * Native pin order: compare manual keys when both threads have one, otherwise
+ * fall back to the pin time, newest first.
+ */
+function byPinOrder(a: PluginSidebarThread, b: PluginSidebarThread): number {
+  const ka = a.pinSortKey;
+  const kb = b.pinSortKey;
+  if (ka && kb) return ka < kb ? -1 : ka > kb ? 1 : 0;
+  return (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
+}
+
+/** The attention bucket a thread belongs to. Order matters: the first match wins. */
 function attentionBucketOf(
   thread: PluginSidebarThread,
   prAttention: string | null,
 ): string {
-  // Running work outranks everything: a busy thread is not parked.
-  if (isBusy(thread)) return "working";
   if (thread.hasPendingInteraction) return "needs-you";
+  if (thread.status === "error" || thread.queuedWork === "failed") {
+    return "needs-you";
+  }
   if (prAttention && PR_NEEDS_ACTION.has(prAttention)) return "needs-you";
+  // Running work outranks parked states: a busy thread is not idle, and an
+  // unread result it is still producing is stale.
+  if (isBusy(thread)) return "working";
   if (prAttention && PR_WAITING.has(prAttention)) return "waiting";
+  if (thread.isUnread) return "review";
   return "idle";
-}
-
-/** Most recent attention first. */
-function byUpdated(a: PluginSidebarThread, b: PluginSidebarThread): number {
-  return b.latestAttentionAt - a.latestAttentionAt;
-}
-
-/** Busy threads first, then most recent attention first. */
-function byStatus(a: PluginSidebarThread, b: PluginSidebarThread): number {
-  const busy = Number(isBusy(b)) - Number(isBusy(a));
-  if (busy !== 0) return busy;
-  return b.latestAttentionAt - a.latestAttentionAt;
 }
 
 function matchesSearch(
@@ -175,24 +252,6 @@ function matchesSearch(
     .join(" ")
     .toLowerCase();
   return haystack.includes(query);
-}
-
-const TIME_BUCKETS: { key: string; title: string; within: (ms: number) => boolean }[] = [
-  { key: "today", title: "Today", within: (ms) => ms >= startOfDayMs() },
-  { key: "week", title: "Last 7 days", within: (ms) => ms >= startOfDayMs() - 6 * 86_400_000 },
-  { key: "month", title: "Last 30 days", within: (ms) => ms >= startOfDayMs() - 29 * 86_400_000 },
-  { key: "older", title: "Older", within: () => true },
-];
-
-let startOfDayCache = 0;
-let startOfDayStamp = 0;
-function startOfDayMs(): number {
-  const now = Date.now();
-  if (now - startOfDayStamp > 60_000) {
-    startOfDayCache = startOfDay(now);
-    startOfDayStamp = now;
-  }
-  return startOfDayCache;
 }
 
 export function RichThreadList({
@@ -285,35 +344,28 @@ export function RichThreadList({
   );
   const [search, setSearch] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [modHeld, setModHeld] = useState(false);
   const [sectionDialogOpen, setSectionDialogOpen] = useState(false);
   const [newSectionName, setNewSectionName] = useState("");
   const [creatingSection, setCreatingSection] = useState(false);
+  const [sectionError, setSectionError] = useState<string | null>(null);
+  const [toolbarHeight, setToolbarHeight] = useState(0);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Track the app command modifier so rows can show their jump-shortcut pill
-  // the moment it is held, the way bb's own list does.
+  // Measure the sticky toolbar so the virtualizer's window is not offset by it.
   useEffect(() => {
-    const isModifier = (key: string) => key === "Meta" || key === "Control";
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (isModifier(event.key)) setModHeld(true);
-    };
-    const onKeyUp = (event: KeyboardEvent) => {
-      if (isModifier(event.key)) setModHeld(false);
-    };
-    const onBlur = () => setModHeld(false);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
-    };
+    const element = toolbarRef.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => {
+      setToolbarHeight(element.getBoundingClientRect().height);
+    });
+    observer.observe(element);
+    setToolbarHeight(element.getBoundingClientRect().height);
+    return () => observer.disconnect();
   }, []);
 
   const lifecycles = useMemo(
@@ -330,6 +382,21 @@ export function RichThreadList({
     return map;
   }, [sidebar.projects]);
 
+  const sectionNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const section of sidebar.sections) map.set(section.id, section.name);
+    return map;
+  }, [sidebar.sections]);
+
+  const providers = experimental_useProviders();
+  const providerById = useMemo(() => {
+    const map = new Map<string, ProviderRecord>();
+    for (const provider of providers.providers) {
+      map.set(provider.id, provider as unknown as ProviderRecord);
+    }
+    return map;
+  }, [providers.providers]);
+
   const threads = useMemo(
     () => sidebar.threads.filter((thread) => !thread.isHidden),
     [sidebar.threads],
@@ -338,8 +405,8 @@ export function RichThreadList({
   const query = search.trim().toLowerCase();
 
   // Pull requests back both the "Has pull request" filter and Attention
-  // grouping. The plugin answers from what it already has, and one batched
-  // request per machine refreshes stale rows in the background.
+  // grouping. The plugin answers from what it has, and one batched request per
+  // machine refreshes stale rows in the background.
   const needsPullRequests = prOnly || grouping === "attention";
   const environmentIds = useMemo(() => {
     const ids = new Set<string>();
@@ -350,117 +417,68 @@ export function RichThreadList({
     // The keyed read accepts at most 200 keys per call.
     return [...ids].slice(0, 200);
   }, [threads]);
-  const { data: pullRequests } = experimental_useRpcKeyedQuery({
-    pluginId: "bb--github-pr-status",
-    contract: githubPrStatus,
-    method: "pullRequests",
-    keys: needsPullRequests ? environmentIds : [],
-  });
-  const prAttentionOf = (thread: PluginSidebarThread): string | null => {
-    const id = thread.environment?.id;
-    if (!id) return null;
-    const row = pullRequests?.[id];
-    return row?.outcome === "available" ? row.pullRequest.attention : null;
-  };
-  const hasPullRequest = (thread: PluginSidebarThread): boolean => {
-    const id = thread.environment?.id;
-    if (!id) return false;
-    return pullRequests?.[id]?.outcome === "available";
-  };
+  const { data: pullRequests, error: pullRequestsError } =
+    experimental_useRpcKeyedQuery({
+      pluginId: "bb--github-pr-status",
+      contract: githubPrStatus,
+      method: "pullRequests",
+      keys: needsPullRequests ? environmentIds : [],
+    });
+
+  const prAttentionById = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!pullRequests) return map;
+    for (const [environmentId, row] of Object.entries(pullRequests)) {
+      if (row.outcome === "available") {
+        map.set(environmentId, row.pullRequest.attention);
+      }
+    }
+    return map;
+  }, [pullRequests]);
 
   const visible = useMemo(
     () =>
       threads.filter((thread) => {
+        // The open thread always stays listed: filtering it out mid-turn makes
+        // the list jump and breaks next/previous.
+        if (thread.id === activeThreadId) return true;
         if (unreadOnly && !thread.isUnread) return false;
-        if (prOnly && !hasPullRequest(thread)) return false;
+        if (prOnly && !thread.environment?.id) return false;
+        if (prOnly && !prAttentionById.has(thread.environment!.id!)) return false;
         return matchesSearch(
           thread,
           projects.get(thread.projectId) ?? null,
           query,
         );
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [threads, unreadOnly, prOnly, pullRequests, query, projects],
+    [threads, activeThreadId, unreadOnly, prOnly, prAttentionById, query, projects],
   );
 
   const draftIds = useSidebarThreadDraftIds();
-
   const byOrder = ordering === "status" ? byStatus : byUpdated;
 
-  const rows = useMemo<Row[]>(() => {
-    if (sidebar.status !== "ready" && visible.length === 0) return [];
-
-    const byId = new Map(visible.map((thread) => [thread.id, thread]));
-    const childrenOf = new Map<string, PluginSidebarThread[]>();
-    const roots: PluginSidebarThread[] = [];
-    const depthOf = (thread: PluginSidebarThread): number => {
-      let depth = 0;
-      let parent = thread.parentThreadId;
-      while (parent && byId.has(parent)) {
-        depth += 1;
-        parent = byId.get(parent)!.parentThreadId;
-      }
-      return depth;
-    };
-    for (const thread of visible) {
-      const parent = thread.parentThreadId;
-      if (parent && byId.has(parent)) {
-        const list = childrenOf.get(parent);
-        if (list) list.push(thread);
-        else childrenOf.set(parent, [thread]);
-      } else {
-        roots.push(thread);
-      }
-    }
-
-    // The open thread's ancestors: groups and parents that contain the active
-    // thread stay revealed in this window even when marked collapsed.
-    const activeAncestors = new Set<string>();
-    if (activeThreadId) {
-      let parent = byId.get(activeThreadId)?.parentThreadId ?? null;
-      while (parent && byId.has(parent)) {
-        activeAncestors.add(parent);
-        parent = byId.get(parent)!.parentThreadId;
-      }
-    }
-    const containsActive = (thread: PluginSidebarThread): boolean =>
-      thread.id === activeThreadId || activeAncestors.has(thread.id);
-
-    const pinned = roots.filter((t) => t.isPinned);
-    // Section and Attention are filing/state views: a pinned thread stays in
-    // its own bucket instead of being pulled up into Pinned, so one thread can
-    // be pinned and filed (or pinned and parked) at once. Its row draws a pin
-    // glyph.
-    const keepPinnedInGroups = grouping === "section" || grouping === "attention";
-    const unpinned = keepPinnedInGroups
-      ? roots
-      : roots.filter((t) => !t.isPinned);
-
-    type Group = { key: string; title: string; threads: PluginSidebarThread[]; compose: (() => void) | null };
-    const groups: Group[] = [];
-
-    const groupKeyFor = (
+  const groupKeyOf = useCallback(
+    (
       thread: PluginSidebarThread,
     ): { key: string; title: string; compose: (() => void) | null } => {
       if (grouping === "project") {
-        const name = projects.get(thread.projectId) ?? "Project";
         return {
           key: `project:${thread.projectId}`,
-          title: name,
+          title: projects.get(thread.projectId) ?? "Project",
           compose: () => navigate.toCompose({ projectId: thread.projectId }),
         };
       }
       if (grouping === "section") {
-        const section = sidebar.sections.find((s) => s.id === thread.sectionId);
+        if (!thread.sectionId) {
+          return { key: UNSECTIONED_KEY, title: "Threads", compose: null };
+        }
         return {
-          key: `section:${thread.sectionId ?? "none"}`,
-          title: section?.name ?? "Threads",
-          compose: section
-            ? () =>
-                navigate.toCompose({
-                  placement: { sectionId: section.id, pinned: false },
-                })
-            : null,
+          key: `section:${thread.sectionId}`,
+          title: sectionNames.get(thread.sectionId) ?? "Section",
+          compose: () =>
+            navigate.toCompose({
+              placement: { sectionId: thread.sectionId!, pinned: false },
+            }),
         };
       }
       if (grouping === "machine") {
@@ -472,151 +490,282 @@ export function RichThreadList({
         };
       }
       if (grouping === "attention") {
-        const bucket = attentionBucketOf(thread, prAttentionOf(thread));
+        const bucket = attentionBucketOf(
+          thread,
+          prAttentionById.get(thread.environment?.id ?? "") ?? null,
+        );
         const meta = ATTENTION_BUCKETS.find((b) => b.key === bucket)!;
         return { key: `attention:${bucket}`, title: meta.title, compose: null };
       }
-      const bucket = TIME_BUCKETS.find((b) =>
-        b.within(thread.latestAttentionAt),
-      )!;
+      const bucket = TIME_BUCKETS.find((b) => b.within(thread.latestAttentionAt))!;
       return { key: `time:${bucket.key}`, title: bucket.title, compose: null };
+    },
+    [grouping, projects, sectionNames, prAttentionById, navigate],
+  );
+
+  const rows = useMemo<Row[]>(() => {
+    const byId = new Map(visible.map((thread) => [thread.id, thread]));
+
+    // Ancestors of the open thread stay revealed in this window even when
+    // their group or parent is marked collapsed.
+    const activeAncestors = new Set<string>();
+    {
+      const seen = new Set<string>();
+      let parent = byId.get(activeThreadId ?? "")?.parentThreadId ?? null;
+      while (parent && byId.has(parent) && !seen.has(parent)) {
+        seen.add(parent);
+        activeAncestors.add(parent);
+        parent = byId.get(parent)!.parentThreadId;
+      }
+    }
+    const containsActive = (thread: PluginSidebarThread): boolean =>
+      thread.id === activeThreadId || activeAncestors.has(thread.id);
+
+    // 1. Bucket every thread by its own group. A child whose parent lives in
+    //    another group is not forced under that parent: it becomes a root of
+    //    its own group, so a running child never hides in an idle parent's
+    //    bucket.
+    const groups = new Map<string, Group>();
+    const orderedKeys: string[] = [];
+    const seed = (group: Omit<Group, "threads">) => {
+      if (groups.has(group.key)) return;
+      groups.set(group.key, { ...group, threads: [] });
+      orderedKeys.push(group.key);
     };
 
     if (grouping === "section") {
+      // Server order, so sections do not jump around as activity changes.
       for (const section of sidebar.sections) {
-        groups.push({
+        seed({
           key: `section:${section.id}`,
           title: section.name,
-          threads: [],
           compose: () =>
             navigate.toCompose({
               placement: { sectionId: section.id, pinned: false },
             }),
         });
       }
+      seed({ key: UNSECTIONED_KEY, title: "Threads", compose: null });
     }
-    const groupIndex = new Map(groups.map((g, i) => [g.key, i]));
-
-    const pushThread = (thread: PluginSidebarThread) => {
-      const group = groupKeyFor(thread);
-      let index = groupIndex.get(group.key);
-      if (index === undefined) {
-        index = groups.length;
-        groupIndex.set(group.key, index);
-        groups.push({ ...group, threads: [] });
+    if (grouping === "attention") {
+      for (const bucket of ATTENTION_BUCKETS) {
+        seed({
+          key: `attention:${bucket.key}`,
+          title: bucket.title,
+          compose: null,
+        });
       }
-      groups[index].threads.push(thread);
-    };
-
-    for (const thread of unpinned) pushThread(thread);
-
-    // Order groups: time buckets and attention buckets are fixed; other
-    // groupings follow their most recent thread's attention.
+    }
     if (grouping === "updated") {
-      groups.sort(
-        (a, b) =>
-          TIME_BUCKETS.findIndex((bucket) => `time:${bucket.key}` === a.key) -
-          TIME_BUCKETS.findIndex((bucket) => `time:${bucket.key}` === b.key),
-      );
-    } else if (grouping === "attention") {
-      groups.sort(
-        (a, b) =>
-          ATTENTION_BUCKETS.findIndex((bucket) => `attention:${bucket.key}` === a.key) -
-          ATTENTION_BUCKETS.findIndex((bucket) => `attention:${bucket.key}` === b.key),
-      );
-    } else {
-      groups.sort((a, b) => {
-        const aTime = Math.max(...a.threads.map((t) => t.latestAttentionAt), 0);
-        const bTime = Math.max(...b.threads.map((t) => t.latestAttentionAt), 0);
+      for (const bucket of TIME_BUCKETS) {
+        seed({ key: `time:${bucket.key}`, title: bucket.title, compose: null });
+      }
+    }
+
+    for (const thread of visible) {
+      const descriptor = groupKeyOf(thread);
+      seed(descriptor);
+      groups.get(descriptor.key)!.threads.push(thread);
+    }
+
+    // Project and machine groups are not seeded: order them by their most
+    // recent thread so the busiest context is on top.
+    if (grouping === "project" || grouping === "machine") {
+      orderedKeys.sort((a, b) => {
+        const aTime = Math.max(
+          ...(groups.get(a)?.threads.map(updatedKey) ?? [0]),
+        );
+        const bTime = Math.max(
+          ...(groups.get(b)?.threads.map(updatedKey) ?? [0]),
+        );
         return bTime - aTime;
       });
     }
 
-    const rows: Row[] = [];
-    const appendGroup = (group: Group) => {
-      const { key, title, compose } = group;
-      const collapsed =
-        collapsedGroups.includes(key) &&
-        !group.threads.some(containsActive);
-      rows.push({ kind: "group", key, title, threads: group.threads, compose });
+    const appendGroupThreads = (
+      out: Row[],
+      groupThreads: PluginSidebarThread[],
+      collapsed: boolean,
+      mirror: boolean,
+    ) => {
       if (collapsed) return;
-      const sorted = [...group.threads].sort(byOrder);
-      const appendThread = (thread: PluginSidebarThread) => {
+      const inGroup = new Set(groupThreads.map((thread) => thread.id));
+      const childrenOf = new Map<string, PluginSidebarThread[]>();
+      const roots: PluginSidebarThread[] = [];
+      for (const thread of groupThreads) {
+        const parent = thread.parentThreadId;
+        if (parent && inGroup.has(parent)) {
+          const list = childrenOf.get(parent);
+          if (list) list.push(thread);
+          else childrenOf.set(parent, [thread]);
+        } else {
+          roots.push(thread);
+        }
+      }
+      const visited = new Set<string>();
+      const appendThread = (thread: PluginSidebarThread, depth: number) => {
+        if (visited.has(thread.id)) return;
+        visited.add(thread.id);
         const childThreads = (childrenOf.get(thread.id) ?? []).sort(byOrder);
         const childrenCollapsed =
           childThreads.length > 0 &&
           collapsedParents.includes(thread.id) &&
           !childThreads.some(containsActive) &&
           thread.id !== activeThreadId;
-        rows.push({
+        out.push({
           kind: "thread",
           thread,
-          depth: depthOf(thread),
+          depth,
           childThreads,
           childrenCollapsed,
           childrenHaveDrafts: childThreads.some((child) => draftIds.has(child.id)),
+          mirror,
         });
         if (childrenCollapsed) return;
-        for (const child of childThreads) appendThread(child);
+        for (const child of childThreads) appendThread(child, depth + 1);
       };
-      for (const thread of sorted) appendThread(thread);
+      for (const thread of [...roots].sort(byOrder)) appendThread(thread, 0);
     };
 
-    if (pinned.length > 0 && !keepPinnedInGroups) {
-      appendGroup({
-        key: "pinned",
+    const out: Row[] = [];
+
+    // 2. Pinned is a shortcut above the list, not a bucket inside it: the same
+    //    threads stay in their own groups below, so a pin never hides the
+    //    context a thread lives in.
+    const pinned = visible.filter((thread) => thread.isPinned);
+    if (pinned.length > 0) {
+      const collapsed =
+        collapsedGroups.includes(PINNED_KEY) && !pinned.some(containsActive);
+      out.push({
+        kind: "group",
+        key: PINNED_KEY,
         title: "Pinned",
-        compose: () => navigate.toCompose({ placement: { sectionId: null, pinned: true } }),
-        threads: [...pinned].sort((a, b) => {
-          const ka = a.pinSortKey ?? String(a.pinnedAt ?? 0);
-          const kb = b.pinSortKey ?? String(b.pinnedAt ?? 0);
-          return ka < kb ? -1 : ka > kb ? 1 : 0;
-        }),
+        threads: pinned,
+        compose: () =>
+          navigate.toCompose({ placement: { sectionId: null, pinned: true } }),
+        collapsed,
+        pinnedMirror: true,
       });
+      if (!collapsed) {
+        for (const thread of [...pinned].sort(byPinOrder)) {
+          out.push({
+            kind: "thread",
+            thread,
+            depth: 0,
+            childThreads: [],
+            childrenCollapsed: false,
+            childrenHaveDrafts: false,
+            mirror: true,
+          });
+        }
+      }
     }
-    for (const group of groups) {
-      if (group.threads.length === 0) continue;
-      appendGroup(group);
+
+    // 3. The real listing. Sections stay listed even when empty, so a section
+    //    created a moment ago is visible instead of vanishing.
+    const searchActive = query.length > 0;
+    for (const key of orderedKeys) {
+      const group = groups.get(key)!;
+      if (group.threads.length === 0 && grouping !== "section") continue;
+      const collapsed =
+        !searchActive &&
+        collapsedGroups.includes(key) &&
+        !group.threads.some(containsActive);
+      out.push({
+        kind: "group",
+        key,
+        title: group.title,
+        threads: group.threads,
+        compose: group.compose,
+        collapsed,
+        pinnedMirror: false,
+      });
+      appendGroupThreads(out, group.threads, collapsed, false);
     }
-    return rows;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sidebar.status, sidebar.sections, visible, grouping, projects, collapsedGroups, collapsedParents, draftIds, byOrder, navigate, activeThreadId, pullRequests]);
+
+    return out;
+  }, [
+    visible,
+    activeThreadId,
+    grouping,
+    sidebar.sections,
+    groupKeyOf,
+    navigate,
+    byOrder,
+    collapsedGroups,
+    collapsedParents,
+    draftIds,
+    query,
+  ]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => experimental_scrollElement,
-    estimateSize: (index) => (rows[index]?.kind === "group" ? 28 : 46),
+    estimateSize: (index) => (rows[index]?.kind === "group" ? 28 : 50),
     overscan: 10,
+    scrollMargin: toolbarHeight,
     getItemKey: (index) => {
       const row = rows[index];
       return row.kind === "group" ? `g:${row.key}` : `t:${row.thread.id}`;
     },
   });
 
-  const toggleGroup = (key: string) => {
-    setCollapsedGroups((previous) =>
-      previous.includes(key)
-        ? previous.filter((k) => k !== key)
-        : [...previous, key],
+  // Keep the open thread in view: the host's next/previous and ⌘N shortcuts
+  // only see mounted rows, so the list must scroll the active one into place.
+  const activeIndex = useMemo(
+    () =>
+      rows.findIndex(
+        (row) =>
+          row.kind === "thread" && !row.mirror && row.thread.id === activeThreadId,
+      ),
+    [rows, activeThreadId],
+  );
+  useEffect(() => {
+    if (activeIndex < 0) return;
+    virtualizer.scrollToIndex(activeIndex, { align: "auto" });
+  }, [activeIndex, virtualizer]);
+
+  const toggleGroup = useCallback(
+    (key: string) => {
+      setCollapsedGroups((previous) =>
+        previous.includes(key)
+          ? previous.filter((k) => k !== key)
+          : [...previous, key],
+      );
+    },
+    [setCollapsedGroups],
+  );
+
+  const toggleChildren = useCallback(
+    (threadId: string) => {
+      setCollapsedParents((previous) =>
+        previous.includes(threadId)
+          ? previous.filter((k) => k !== threadId)
+          : [...previous, threadId],
+      );
+    },
+    [setCollapsedParents],
+  );
+
+  const moveSection = useCallback(
+    (threadId: string, sectionId: string | null) => {
+      void sdk.threads.update({ threadId, sectionId });
+    },
+    [sdk],
+  );
+
+  const markAllRead = useCallback(() => {
+    const unread = visible.filter((thread) => thread.isUnread).slice(0, 500);
+    void Promise.allSettled(
+      unread.map((thread) => sdk.threads.markRead({ threadId: thread.id })),
     );
-  };
+  }, [sdk, visible]);
 
-  const toggleChildren = (threadId: string) => {
-    setCollapsedParents((previous) =>
-      previous.includes(threadId)
-        ? previous.filter((k) => k !== threadId)
-        : [...previous, threadId],
-    );
-  };
-
-  const moveSection = (threadId: string, sectionId: string | null) => {
-    void sdk.threads.update({ threadId, sectionId });
-  };
-
-  async function createSection() {
+  const createSection = useCallback(async () => {
     const name = newSectionName.trim();
     if (!name || creatingSection) return;
     setCreatingSection(true);
+    setSectionError(null);
     try {
       await sdk.threadSections.create({ name });
       setNewSectionName("");
@@ -624,296 +773,311 @@ export function RichThreadList({
       // Show the new section right away, so creating one from any grouping
       // lands somewhere visible instead of an empty promise.
       setGrouping("section");
-    } catch {
-      // Leave the dialog open so the name can be retried.
+    } catch (cause) {
+      setSectionError(
+        cause instanceof Error ? cause.message : "Could not create the section.",
+      );
     } finally {
       setCreatingSection(false);
     }
-  }
+  }, [newSectionName, creatingSection, sdk, setGrouping]);
 
-  const markAllRead = () => {
-    void Promise.all(
-      visible
-        .filter((thread) => thread.isUnread)
-        .slice(0, 500)
-        .map((thread) => sdk.threads.markRead({ threadId: thread.id })),
-    );
-  };
+  const display = useMemo(
+    () => ({
+      providerIcon: showProviderIcon,
+      time: showTime,
+      branch: showBranch,
+      machine: showMachine,
+      badges: showBadges,
+    }),
+    [showProviderIcon, showTime, showBranch, showMachine, showBadges],
+  );
 
   const archivedPages = sidebar.experimental_archived;
   const filtersActive = unreadOnly || prOnly || showArchived;
+  const prStatusUnknown = needsPullRequests && Boolean(pullRequestsError);
 
   return (
-    <TooltipProvider delayDuration={300}>
-      <div className={cn("flex min-h-full flex-col", isCompactViewport && "text-base")}>
-        <div className="sticky top-0 z-10 flex items-center gap-1 bg-background/95 px-1.5 pb-1 pt-1 backdrop-blur supports-[backdrop-filter]:bg-background/80">
-          <div className="relative min-w-0 flex-1">
-            <Icon
-              name="Search"
-              className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted-foreground"
-            />
-            <input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Filter threads…"
-              spellCheck={false}
-              aria-label="Filter threads"
-              className="h-7 w-full rounded-md border border-input bg-transparent pl-7 pr-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            />
-          </div>
+    <div className={cn("flex min-h-full flex-col", isCompactViewport && "text-base")}>
+      <div
+        ref={toolbarRef}
+        className="sticky top-0 z-20 flex items-center gap-1 bg-background/95 px-1.5 pb-1 pt-1 backdrop-blur supports-[backdrop-filter]:bg-background/80"
+      >
+        <div className="relative min-w-0 flex-1">
+          <Icon
+            name="Search"
+            className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted-foreground"
+          />
+          <input
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Filter threads…"
+            spellCheck={false}
+            aria-label="Filter threads"
+            className="h-7 w-full rounded-md border border-input bg-transparent pl-7 pr-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          />
+        </div>
 
-          <DropdownMenu>
-            <Tooltip>
-              <DropdownMenuTrigger
-                aria-label="View options"
-                className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <Icon name="SlidersHorizontal" className="h-3.5 w-3.5" />
-                {filtersActive ? (
-                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-foreground" />
-                ) : null}
-              </DropdownMenuTrigger>
-              <TooltipContent>View options</TooltipContent>
-            </Tooltip>
-            <DropdownMenuContent align="end" side="bottom" className="w-52">
-              <DropdownMenuLabel>Grouping</DropdownMenuLabel>
-              {GROUPINGS.map((option) => (
-                <DropdownMenuItem
-                  key={option.value}
-                  onSelect={() => setGrouping(option.value)}
-                >
-                  <Icon name={option.icon} className="h-3.5 w-3.5" />
-                  {option.label}
-                  {grouping === option.value ? (
-                    <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
-                  ) : null}
-                </DropdownMenuItem>
-              ))}
-
-              <DropdownMenuSeparator />
-              <DropdownMenuLabel>Ordering</DropdownMenuLabel>
-              {ORDERINGS.map((option) => (
-                <DropdownMenuItem
-                  key={option.value}
-                  onSelect={() => setOrdering(option.value)}
-                >
-                  <Icon name={option.icon} className="h-3.5 w-3.5" />
-                  {option.label}
-                  {ordering === option.value ? (
-                    <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
-                  ) : null}
-                </DropdownMenuItem>
-              ))}
-
-              <DropdownMenuSeparator />
-              <DropdownMenuLabel>Show</DropdownMenuLabel>
-              <DropdownMenuCheckboxItem
-                checked={showProviderIcon}
-                onCheckedChange={(checked) =>
-                  setShowProviderIcon(checked === true)
-                }
-                onSelect={(event) => event.preventDefault()}
-              >
-                Provider icons
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={showTime}
-                onCheckedChange={(checked) => setShowTime(checked === true)}
-                onSelect={(event) => event.preventDefault()}
-              >
-                Relative time
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={showBranch}
-                onCheckedChange={(checked) => setShowBranch(checked === true)}
-                onSelect={(event) => event.preventDefault()}
-              >
-                Branch
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={showMachine}
-                onCheckedChange={(checked) => setShowMachine(checked === true)}
-                onSelect={(event) => event.preventDefault()}
-              >
-                Machine
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={showBadges}
-                onCheckedChange={(checked) => setShowBadges(checked === true)}
-                onSelect={(event) => event.preventDefault()}
-              >
-                Badges (PR, …)
-              </DropdownMenuCheckboxItem>
-
-              <DropdownMenuSeparator />
-              <DropdownMenuLabel>Filters</DropdownMenuLabel>
-              <DropdownMenuCheckboxItem
-                checked={unreadOnly}
-                onCheckedChange={(checked) => setUnreadOnly(checked === true)}
-                onSelect={(event) => event.preventDefault()}
-              >
-                Unread only
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={prOnly}
-                onCheckedChange={(checked) => setPrOnly(checked === true)}
-                onSelect={(event) => event.preventDefault()}
-              >
-                Has pull request
-              </DropdownMenuCheckboxItem>
-              <DropdownMenuCheckboxItem
-                checked={showArchived}
-                onCheckedChange={(checked) => setShowArchived(checked === true)}
-                onSelect={(event) => event.preventDefault()}
-              >
-                Archived
-              </DropdownMenuCheckboxItem>
-
-              <DropdownMenuSeparator />
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            title="View options"
+            aria-label="View options"
+            className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <Icon name="SlidersHorizontal" className="h-3.5 w-3.5" />
+            {filtersActive ? (
+              <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-foreground" />
+            ) : null}
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" side="bottom" className="w-52">
+            <DropdownMenuLabel>Grouping</DropdownMenuLabel>
+            {GROUPINGS.map((option) => (
               <DropdownMenuItem
-                onSelect={() => {
-                  setNewSectionName("");
-                  setSectionDialogOpen(true);
-                }}
+                key={option.value}
+                onSelect={() => setGrouping(option.value)}
               >
-                <Icon name="FolderPlus" className="h-3.5 w-3.5" />
-                New section…
+                <Icon name={option.icon} className="h-3.5 w-3.5" />
+                {option.label}
+                {grouping === option.value ? (
+                  <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
+                ) : null}
               </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={markAllRead}>
-                <Icon name="CircleCheck" className="h-3.5 w-3.5" />
-                Mark All as Read
+            ))}
+
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Ordering</DropdownMenuLabel>
+            {ORDERINGS.map((option) => (
+              <DropdownMenuItem
+                key={option.value}
+                onSelect={() => setOrdering(option.value)}
+              >
+                <Icon name={option.icon} className="h-3.5 w-3.5" />
+                {option.label}
+                {ordering === option.value ? (
+                  <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
+                ) : null}
               </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+            ))}
 
-        <div className="px-1.5">          {sidebar.status === "loading" && visible.length === 0 ? (
-            <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-              Loading threads…
-            </p>
-          ) : sidebar.status === "error" ? (
-            <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-              Threads could not load.
-            </p>
-          ) : rows.length === 0 ? (
-            <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-              {query || unreadOnly || prOnly
-                ? "No threads match the filters."
-                : "No active threads."}
-            </p>
-          ) : (
-            <div
-              className="relative w-full"
-              style={{ height: virtualizer.getTotalSize() }}
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Show</DropdownMenuLabel>
+            <DropdownMenuCheckboxItem
+              checked={showProviderIcon}
+              onCheckedChange={(checked) => setShowProviderIcon(checked === true)}
+              onSelect={(event) => event.preventDefault()}
             >
-              {virtualizer.getVirtualItems().map((item) => {
-                const row = rows[item.index];
-                return (
-                  <div
-                    key={item.key}
-                    data-index={item.index}
-                    ref={virtualizer.measureElement}
-                    className="absolute left-0 top-0 w-full"
-                    style={{ transform: `translateY(${item.start}px)` }}
-                  >
-                    {row.kind === "group" ? (
-                      <GroupHeader
-                        title={row.title}
-                        threads={row.threads}
-                        collapsed={collapsedGroups.includes(row.key)}
-                        draftIds={draftIds}
-                        compose={row.compose}
-                        onToggle={() => toggleGroup(row.key)}
-                      />
-                    ) : (
-                      <ThreadRow
-                        thread={row.thread}
-                        projectName={projects.get(row.thread.projectId) ?? null}
-                        depth={row.depth}
-                        active={row.thread.id === activeThreadId}
-                        nowMs={nowMs}
-                        modHeld={modHeld}
-                        showPinIndicator={
-                          (grouping === "section" ||
-                            grouping === "attention") &&
-                          row.thread.isPinned
-                        }
-                        display={{
-                          providerIcon: showProviderIcon,
-                          time: showTime,
-                          branch: showBranch,
-                          machine: showMachine,
-                          badges: showBadges,
-                        }}
-                        childThreads={row.childThreads}
-                        childrenCollapsed={row.childrenCollapsed}
-                        childrenHaveDrafts={row.childrenHaveDrafts}
-                        sections={sidebar.sections}
-                        onNavigate={onNavigate}
-                        onToggleChildren={toggleChildren}
-                        onMoveSection={moveSection}
-                      />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {archivedPages?.status === "ready" && archivedPages.hasNextPage ? (
-            <button
-              type="button"
-              onClick={() => void archivedPages.fetchNextPage()}
-              disabled={archivedPages.isFetchingNextPage}
-              className="mx-auto mt-1 block rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+              Provider icons
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem
+              checked={showTime}
+              onCheckedChange={(checked) => setShowTime(checked === true)}
+              onSelect={(event) => event.preventDefault()}
             >
-              {archivedPages.isFetchingNextPage ? "Loading…" : "Show more"}
-            </button>
-          ) : null}
-        </div>
+              Relative time
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem
+              checked={showBranch}
+              onCheckedChange={(checked) => setShowBranch(checked === true)}
+              onSelect={(event) => event.preventDefault()}
+            >
+              Branch
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem
+              checked={showMachine}
+              onCheckedChange={(checked) => setShowMachine(checked === true)}
+              onSelect={(event) => event.preventDefault()}
+            >
+              Machine
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem
+              checked={showBadges}
+              onCheckedChange={(checked) => setShowBadges(checked === true)}
+              onSelect={(event) => event.preventDefault()}
+            >
+              Badges (PR, …)
+            </DropdownMenuCheckboxItem>
 
-        <Dialog open={sectionDialogOpen} onOpenChange={setSectionDialogOpen}>
-          <DialogContent className="sm:max-w-sm">
-            <DialogHeader>
-              <DialogTitle>New section</DialogTitle>
-            </DialogHeader>
-            <form
-              onSubmit={(event) => {
-                event.preventDefault();
-                void createSection();
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Filters</DropdownMenuLabel>
+            <DropdownMenuCheckboxItem
+              checked={unreadOnly}
+              onCheckedChange={(checked) => setUnreadOnly(checked === true)}
+              onSelect={(event) => event.preventDefault()}
+            >
+              Unread only
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem
+              checked={prOnly}
+              onCheckedChange={(checked) => setPrOnly(checked === true)}
+              onSelect={(event) => event.preventDefault()}
+            >
+              Has pull request
+            </DropdownMenuCheckboxItem>
+            <DropdownMenuCheckboxItem
+              checked={showArchived}
+              onCheckedChange={(checked) => setShowArchived(checked === true)}
+              onSelect={(event) => event.preventDefault()}
+            >
+              Archived
+            </DropdownMenuCheckboxItem>
+
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              onSelect={() => {
+                setNewSectionName("");
+                setSectionError(null);
+                setSectionDialogOpen(true);
               }}
-              className="flex flex-col gap-3"
             >
-              <input
-                autoFocus
-                value={newSectionName}
-                onChange={(event) => setNewSectionName(event.target.value)}
-                placeholder="Section name"
-                aria-label="Section name"
-                spellCheck={false}
-                className="h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              />
-              <DialogFooter>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  onClick={() => setSectionDialogOpen(false)}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  type="submit"
-                  disabled={!newSectionName.trim() || creatingSection}
-                >
-                  {creatingSection ? "Creating…" : "Create"}
-                </Button>
-              </DialogFooter>
-            </form>
-          </DialogContent>
-        </Dialog>
+              <Icon name="FolderPlus" className="h-3.5 w-3.5" />
+              New section…
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={markAllRead}>
+              <Icon name="CircleCheck" className="h-3.5 w-3.5" />
+              Mark All as Read
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
-    </TooltipProvider>
+
+      <div className="px-1.5">
+        {prStatusUnknown ? (
+          <p className="px-2 pt-1 text-[11px] text-muted-foreground">
+            Pull request status is unavailable, so Attention grouping may be
+            incomplete.
+          </p>
+        ) : null}
+
+        {sidebar.status === "loading" && visible.length === 0 ? (
+          <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+            Loading threads…
+          </p>
+        ) : sidebar.status === "error" ? (
+          <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+            Threads could not load.
+          </p>
+        ) : rows.length === 0 ? (
+          <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+            {query || unreadOnly || prOnly
+              ? "No threads match the filters."
+              : "No active threads."}
+          </p>
+        ) : (
+          <div
+            className="relative w-full"
+            style={{ height: virtualizer.getTotalSize() }}
+          >
+            {virtualizer.getVirtualItems().map((item) => {
+              const row = rows[item.index];
+              return (
+                <div
+                  key={item.key}
+                  data-index={item.index}
+                  ref={virtualizer.measureElement}
+                  className="absolute left-0 top-0 w-full"
+                  style={{
+                    transform: `translateY(${item.start - virtualizer.options.scrollMargin}px)`,
+                  }}
+                >
+                  {row.kind === "group" ? (
+                    <GroupHeader
+                      title={row.title}
+                      threads={row.threads}
+                      collapsed={row.collapsed}
+                      pinnedMirror={row.pinnedMirror}
+                      draftIds={draftIds}
+                      compose={row.compose}
+                      onToggle={() => toggleGroup(row.key)}
+                    />
+                  ) : (
+                    <ThreadRow
+                      thread={row.thread}
+                      provider={
+                        providerById.get(row.thread.providerId) ?? null
+                      }
+                      projectName={
+                        projects.get(row.thread.projectId) ?? null
+                      }
+                      sectionName={
+                        row.thread.sectionId
+                          ? (sectionNames.get(row.thread.sectionId) ?? null)
+                          : null
+                      }
+                      depth={row.depth}
+                      active={row.thread.id === activeThreadId}
+                      nowMs={nowMs}
+                      display={display}
+                      childThreads={row.childThreads}
+                      childrenCollapsed={row.childrenCollapsed}
+                      childrenHaveDrafts={row.childrenHaveDrafts}
+                      sections={sidebar.sections}
+                      mirror={row.mirror}
+                      onNavigate={onNavigate}
+                      onToggleChildren={toggleChildren}
+                      onMoveSection={moveSection}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {archivedPages?.status === "ready" && archivedPages.hasNextPage ? (
+          <button
+            type="button"
+            onClick={() => void archivedPages.fetchNextPage()}
+            disabled={archivedPages.isFetchingNextPage}
+            className="mx-auto mt-1 block rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+          >
+            {archivedPages.isFetchingNextPage ? "Loading…" : "Show more"}
+          </button>
+        ) : null}
+      </div>
+
+      <Dialog open={sectionDialogOpen} onOpenChange={setSectionDialogOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>New section</DialogTitle>
+          </DialogHeader>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void createSection();
+            }}
+            className="flex flex-col gap-3"
+          >
+            <input
+              autoFocus
+              value={newSectionName}
+              onChange={(event) => setNewSectionName(event.target.value)}
+              placeholder="Section name"
+              aria-label="Section name"
+              spellCheck={false}
+              className="h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+            {sectionError ? (
+              <p className="text-xs text-destructive">{sectionError}</p>
+            ) : null}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setSectionDialogOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={!newSectionName.trim() || creatingSection}
+              >
+                {creatingSection ? "Creating…" : "Create"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
   );
 }
 
@@ -921,6 +1085,7 @@ function GroupHeader({
   title,
   threads,
   collapsed,
+  pinnedMirror,
   draftIds,
   compose,
   onToggle,
@@ -928,10 +1093,13 @@ function GroupHeader({
   title: string;
   threads: PluginSidebarThread[];
   collapsed: boolean;
+  pinnedMirror: boolean;
   draftIds: ReadonlySet<string>;
   compose: (() => void) | null;
   onToggle: () => void;
 }) {
+  // Roll up the whole group, nested threads included: activity that only lives
+  // in a child must still light up the header.
   const status = resolveThreadStatus({
     thread: null,
     hiddenThreads: collapsed ? threads : [],
@@ -946,12 +1114,16 @@ function GroupHeader({
         type="button"
         onClick={onToggle}
         aria-expanded={!collapsed}
+        title={collapsed ? `Expand ${title}` : `Collapse ${title}`}
         className="flex min-w-0 flex-1 items-center gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <Icon
           name={collapsed ? "ChevronRight" : "ChevronDown"}
           className="h-3 w-3 shrink-0"
         />
+        {pinnedMirror ? (
+          <Icon name="Pin" aria-hidden className="h-3 w-3 shrink-0" />
+        ) : null}
         <span className="shrink-0">{title}</span>
         <span className="shrink-0 opacity-60">{threads.length}</span>
         {unread ? (
@@ -967,22 +1139,18 @@ function GroupHeader({
         />
       </button>
       {compose ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-label={`New thread in ${title}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                compose();
-              }}
-              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/header:opacity-100"
-            >
-              <Icon name="Plus" className="h-3 w-3" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>New thread in {title}</TooltipContent>
-        </Tooltip>
+        <button
+          type="button"
+          aria-label={`New thread in ${title}`}
+          title={`New thread in ${title}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            compose();
+          }}
+          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/header:opacity-100"
+        >
+          <Icon name="Plus" className="h-3 w-3" />
+        </button>
       ) : null}
     </div>
   );

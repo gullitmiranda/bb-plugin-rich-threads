@@ -7,14 +7,14 @@ Cursor-style list.
 
 Every thread row shows:
 
-- Title, with the agent provider's icon.
-- Relative time of the last attention (`now`, `5m`, `2h`, `3d`, `2mo`…).
-- bb's status glyph (running, waiting for input, unread, queued, archived).
-- A metadata line: **project · branch (worktree mark) · host** and bb's row
-  metadata — including the GitHub PR badge from the bundled PR Status plugin.
-- Hover quick actions: pin, mark read/unread, archive, and bb's full thread
-  menu (rename becomes inline editing, delete confirms, plugins contribute
-  their actions).
+- A status indicator on the left, the title in the middle, and PR badges and
+  relative time on the right. An unsent message and a draft PR have distinct marks.
+- A secondary line with the provider icon and workspace context. It avoids
+  repeating the project or machine when that information is already in the
+  group header. Attention rows prioritize the reason a PR needs attention.
+- One **Thread actions** menu on hover or keyboard focus, always visible on
+  touch. It includes pin, mark read/unread, archive, and Move to section, along
+  with bb's other thread actions.
 - Right-click opens bb's thread context menu; drag a row to the main area to
   open it in a split.
 
@@ -27,9 +27,10 @@ Above the rows:
 - A **Pinned** group always sits above the list as a shortcut. It never removes
   threads from the groups below, so a pinned thread still shows up in its own
   project, section, bucket, or machine, and a pinned child thread is listed
-  there too. The Pinned copy shows the thread's section, since it is far from
-  the group the thread lives in.
-- **Filters** menu: show archived, unread only, has pull request.
+  there too. The Pinned copy shows the thread's section when set. Numbered
+  shortcuts belong to the main list only, so the two copies never compete.
+- A **View options** menu with Grouping, Ordering, and Show submenus, followed
+  by filters, New section, and Mark All as Read.
 
 Group headers collapse (state persists per window) and show a count plus
 unread/working indicators, counting nested threads too. A thread nests under
@@ -40,7 +41,7 @@ the host's next/previous and ⌘N shortcuts reach it.
 
 **Attention grouping** separates what is blocked on you from what is parked on
 someone else, using the bundled GitHub PR Status plugin's `attention` value.
-The first match wins:
+Groups appear in this order:
 
 - **Needs you** — the agent is waiting on an approval or answer, the thread
   failed, a queued message failed to send, or the pull request needs your
@@ -52,10 +53,10 @@ The first match wins:
   `checks_pending`, `queued` (merge queue), `blocked`.
 - **Idle** — everything else.
 
-Running work outranks parked states, so a busy thread is never listed as
-waiting or idle. Pull requests load for every environment while this grouping
-or the "Has pull request" filter is on, in one batched request per machine; the
-plugin answers from what it has and refreshes in the background.
+Needs you takes precedence, followed by Working, Waiting, Review, and Idle.
+The sidebar reads PR details for up to 200 environments when badges,
+Attention grouping, or the PR filter need them. The bundled PR plugin
+refreshes stale results in the background.
 
 ## How it works
 
@@ -99,9 +100,8 @@ Revert to bb's own list any time with `__automatic__` or `__builtin__`
 
 ## UI components
 
-`components/ui/` is vendored source you own (the shadcn model). Only
-`button`, `dropdown-menu`, `icon`, and `input` are imported by this plugin;
-the rest is stock from the scaffold and can be deleted.
+`components/ui/` contains vendored components from the bb registry, including
+button, dialog, dropdown menu, and icon.
 
 Shimmed packages (react, radix portal primitives, sonner) stay in
 `devDependencies`; `zod` and `@tanstack/react-virtual` are real dependencies

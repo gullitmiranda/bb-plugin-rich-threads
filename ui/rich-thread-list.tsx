@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   experimental_resolveThreadStatus as resolveThreadStatus,
   experimental_ThreadStatusGlyph as ThreadStatusGlyph,
@@ -24,7 +24,11 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuPortal,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -35,6 +39,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 import { cn } from "@/lib/utils";
 import { useLocalState } from "@/lib/persistent-state";
 import { startOfDay } from "@/lib/relative-time";
@@ -43,6 +48,7 @@ import type { ProviderRecord } from "./thread-row";
 
 type Grouping = "updated" | "attention" | "project" | "section" | "machine";
 type Ordering = "updated" | "status";
+type MenuPage = "grouping" | "ordering" | "show";
 
 const GROUPINGS: { value: Grouping; label: string; icon: string }[] = [
   { value: "updated", label: "Updated", icon: "Clock" },
@@ -84,6 +90,17 @@ const PR_WAITING = new Set([
   "checks_pending",
   "queued",
   "blocked",
+]);
+
+const PR_REASONS = new Map([
+  ["review_requested", "Awaiting PR review"],
+  ["checks_pending", "CI running"],
+  ["queued", "In merge queue"],
+  ["blocked", "PR blocked"],
+  ["changes_requested", "Changes requested"],
+  ["checks_failed", "CI failed"],
+  ["conflicts", "Merge conflicts"],
+  ["ready_to_merge", "Ready to merge"],
 ]);
 
 const TIME_BUCKETS: { key: string; title: string; within: (ms: number) => boolean }[] = [
@@ -263,6 +280,8 @@ export function RichThreadList({
   const pluginId = experimental_usePluginId();
   const navigate = useBbNavigate();
   const sdk = useSdk();
+  const compactMenu = useIsCompactViewport();
+  const [menuPage, setMenuPage] = useState<MenuPage | null>(null);
 
   const [grouping, setGrouping] = useLocalState<Grouping>(
     "grouping",
@@ -404,10 +423,9 @@ export function RichThreadList({
 
   const query = search.trim().toLowerCase();
 
-  // Pull requests back both the "Has pull request" filter and Attention
-  // grouping. The plugin answers from what it has, and one batched request per
-  // machine refreshes stale rows in the background.
-  const needsPullRequests = prOnly || grouping === "attention";
+  // PR details drive the badges, the PR filter and Attention grouping.
+  // The bundled plugin refreshes stale rows in the background.
+  const needsPullRequests = showBadges || prOnly || grouping === "attention";
   const environmentIds = useMemo(() => {
     const ids = new Set<string>();
     for (const thread of threads) {
@@ -701,12 +719,13 @@ export function RichThreadList({
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => experimental_scrollElement,
-    estimateSize: (index) => (rows[index]?.kind === "group" ? 28 : 50),
+    estimateSize: (index) => (rows[index]?.kind === "group" ? (index === 0 ? 30 : 40) : 50),
     overscan: 10,
     scrollMargin: toolbarHeight,
     getItemKey: (index) => {
       const row = rows[index];
-      return row.kind === "group" ? `g:${row.key}` : `t:${row.thread.id}`;
+      if (row.kind === "group") return `g:${row.key}`;
+      return `${row.mirror ? "pinned" : "thread"}:${row.thread.id}`;
     },
   });
 
@@ -793,9 +812,10 @@ export function RichThreadList({
     [showProviderIcon, showTime, showBranch, showMachine, showBadges],
   );
 
+  const displayWithoutMachine = useMemo(() => ({ ...display, machine: false }), [display]);
   const archivedPages = sidebar.experimental_archived;
   const filtersActive = unreadOnly || prOnly || showArchived;
-  const prStatusUnknown = needsPullRequests && Boolean(pullRequestsError);
+  const prStatusUnknown = (prOnly || grouping === "attention") && Boolean(pullRequestsError);
 
   return (
     <div className={cn("flex min-h-full flex-col", isCompactViewport && "text-base")}>
@@ -818,124 +838,113 @@ export function RichThreadList({
           />
         </div>
 
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={(open) => { if (!open) setMenuPage(null); }}>
           <DropdownMenuTrigger
             title="View options"
             aria-label="View options"
             className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            <Icon name="SlidersHorizontal" className="h-3.5 w-3.5" />
+            <Icon name="Filter" className="h-3.5 w-3.5" aria-hidden />
             {filtersActive ? (
               <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-foreground" />
             ) : null}
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" side="bottom" className="w-52">
-            <DropdownMenuLabel>Grouping</DropdownMenuLabel>
-            {GROUPINGS.map((option) => (
-              <DropdownMenuItem
-                key={option.value}
-                onSelect={() => setGrouping(option.value)}
+          <DropdownMenuContent align="end" side="bottom" mobileTitle="View options" className={compactMenu ? undefined : "w-52"}>
+            <ViewSubmenu compact={compactMenu} page={menuPage} setPage={setMenuPage} id="grouping" label="Grouping" current={GROUPINGS.find((option) => option.value === grouping)?.label}>
+                {GROUPINGS.map((option) => (
+                  <DropdownMenuItem key={option.value} role="menuitemradio" aria-checked={grouping === option.value} onSelect={() => setGrouping(option.value)}>
+                    <Icon name={option.icon} className="size-3.5" aria-hidden />
+                    {option.label}
+                    {grouping === option.value && <Icon name="Check" className="ml-auto size-3.5" aria-hidden />}
+                  </DropdownMenuItem>
+                ))}
+            </ViewSubmenu>
+            <ViewSubmenu compact={compactMenu} page={menuPage} setPage={setMenuPage} id="ordering" label="Ordering" current={ORDERINGS.find((option) => option.value === ordering)?.label}>
+                {ORDERINGS.map((option) => (
+                  <DropdownMenuItem key={option.value} role="menuitemradio" aria-checked={ordering === option.value} onSelect={() => setOrdering(option.value)}>
+                    <Icon name={option.icon} className="size-3.5" aria-hidden />
+                    {option.label}
+                    {ordering === option.value && <Icon name="Check" className="ml-auto size-3.5" aria-hidden />}
+                  </DropdownMenuItem>
+                ))}
+            </ViewSubmenu>
+            <ViewSubmenu compact={compactMenu} page={menuPage} setPage={setMenuPage} id="show" label="Show">
+              <DropdownMenuCheckboxItem
+                checked={showProviderIcon}
+                onCheckedChange={(checked) => setShowProviderIcon(checked === true)}
+                onSelect={(event) => event.preventDefault()}
               >
-                <Icon name={option.icon} className="h-3.5 w-3.5" />
-                {option.label}
-                {grouping === option.value ? (
-                  <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
-                ) : null}
-              </DropdownMenuItem>
-            ))}
-
-            <DropdownMenuSeparator />
-            <DropdownMenuLabel>Ordering</DropdownMenuLabel>
-            {ORDERINGS.map((option) => (
-              <DropdownMenuItem
-                key={option.value}
-                onSelect={() => setOrdering(option.value)}
+                Provider icons
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={showTime}
+                onCheckedChange={(checked) => setShowTime(checked === true)}
+                onSelect={(event) => event.preventDefault()}
               >
-                <Icon name={option.icon} className="h-3.5 w-3.5" />
-                {option.label}
-                {ordering === option.value ? (
-                  <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
-                ) : null}
+                Relative time
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={showBranch}
+                onCheckedChange={(checked) => setShowBranch(checked === true)}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Branch
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={showMachine}
+                onCheckedChange={(checked) => setShowMachine(checked === true)}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Machine
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={showBadges}
+                onCheckedChange={(checked) => setShowBadges(checked === true)}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Badges (PR, …)
+              </DropdownMenuCheckboxItem>
+            </ViewSubmenu>
+            {menuPage === null || !compactMenu ? (<>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>Filters</DropdownMenuLabel>
+              <DropdownMenuCheckboxItem
+                checked={unreadOnly}
+                onCheckedChange={(checked) => setUnreadOnly(checked === true)}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Unread only
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={prOnly}
+                onCheckedChange={(checked) => setPrOnly(checked === true)}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Has pull request
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={showArchived}
+                onCheckedChange={(checked) => setShowArchived(checked === true)}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Archived
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => {
+                  setNewSectionName("");
+                  setSectionError(null);
+                  setSectionDialogOpen(true);
+                }}
+              >
+                <Icon name="FolderPlus" className="h-3.5 w-3.5" />
+                New section…
               </DropdownMenuItem>
-            ))}
-
-            <DropdownMenuSeparator />
-            <DropdownMenuLabel>Show</DropdownMenuLabel>
-            <DropdownMenuCheckboxItem
-              checked={showProviderIcon}
-              onCheckedChange={(checked) => setShowProviderIcon(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Provider icons
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuCheckboxItem
-              checked={showTime}
-              onCheckedChange={(checked) => setShowTime(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Relative time
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuCheckboxItem
-              checked={showBranch}
-              onCheckedChange={(checked) => setShowBranch(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Branch
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuCheckboxItem
-              checked={showMachine}
-              onCheckedChange={(checked) => setShowMachine(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Machine
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuCheckboxItem
-              checked={showBadges}
-              onCheckedChange={(checked) => setShowBadges(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Badges (PR, …)
-            </DropdownMenuCheckboxItem>
-
-            <DropdownMenuSeparator />
-            <DropdownMenuLabel>Filters</DropdownMenuLabel>
-            <DropdownMenuCheckboxItem
-              checked={unreadOnly}
-              onCheckedChange={(checked) => setUnreadOnly(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Unread only
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuCheckboxItem
-              checked={prOnly}
-              onCheckedChange={(checked) => setPrOnly(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Has pull request
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuCheckboxItem
-              checked={showArchived}
-              onCheckedChange={(checked) => setShowArchived(checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              Archived
-            </DropdownMenuCheckboxItem>
-
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              onSelect={() => {
-                setNewSectionName("");
-                setSectionError(null);
-                setSectionDialogOpen(true);
-              }}
-            >
-              <Icon name="FolderPlus" className="h-3.5 w-3.5" />
-              New section…
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={markAllRead}>
-              <Icon name="CircleCheck" className="h-3.5 w-3.5" />
-              Mark All as Read
-            </DropdownMenuItem>
+              <DropdownMenuItem onSelect={markAllRead}>
+                <Icon name="CircleCheck" className="h-3.5 w-3.5" />
+                Mark All as Read
+              </DropdownMenuItem>
+            </>) : null}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -969,12 +978,15 @@ export function RichThreadList({
           >
             {virtualizer.getVirtualItems().map((item) => {
               const row = rows[item.index];
+              const environmentId = row.kind === "thread" ? row.thread.environment?.id : null;
+              const pr = environmentId ? pullRequests?.[environmentId] : undefined;
+              const pullRequest = pr?.outcome === "available" ? pr.pullRequest : null;
               return (
                 <div
                   key={item.key}
                   data-index={item.index}
                   ref={virtualizer.measureElement}
-                  className="absolute left-0 top-0 w-full"
+                  className={cn("absolute left-0 top-0 w-full", row.kind === "group" && item.index > 0 && "pt-3")}
                   style={{
                     transform: `translateY(${item.start - virtualizer.options.scrollMargin}px)`,
                   }}
@@ -996,8 +1008,15 @@ export function RichThreadList({
                         providerById.get(row.thread.providerId) ?? null
                       }
                       projectName={
-                        projects.get(row.thread.projectId) ?? null
+                        grouping === "project" && !row.mirror
+                          ? null
+                          : projects.get(row.thread.projectId) ?? null
                       }
+                      attentionGrouped={grouping === "attention" && !row.mirror}
+                      prDraft={showBadges && pullRequest?.state === "draft"}
+                      prReason={pullRequest && (showBadges || grouping === "attention")
+                        ? PR_REASONS.get(pullRequest.attention) ?? null
+                        : null}
                       sectionName={
                         row.thread.sectionId
                           ? (sectionNames.get(row.thread.sectionId) ?? null)
@@ -1006,7 +1025,7 @@ export function RichThreadList({
                       depth={row.depth}
                       active={row.thread.id === activeThreadId}
                       nowMs={nowMs}
-                      display={display}
+                      display={grouping === "machine" && !row.mirror ? displayWithoutMachine : display}
                       childThreads={row.childThreads}
                       childrenCollapsed={row.childrenCollapsed}
                       childrenHaveDrafts={row.childrenHaveDrafts}
@@ -1081,6 +1100,42 @@ export function RichThreadList({
   );
 }
 
+function ViewSubmenu({ compact, page, setPage, id, label, current, children }: {
+  compact: boolean;
+  page: MenuPage | null;
+  setPage: (page: MenuPage | null) => void;
+  id: MenuPage;
+  label: string;
+  current?: string;
+  children: ReactNode;
+}) {
+  const text = <><span>{label}</span>{current && <span className="ml-auto text-muted-foreground">{current}</span>}</>;
+  if (compact) {
+    if (page === id) return (<>
+      <DropdownMenuItem onSelect={(event) => { event.preventDefault(); setPage(null); }}>
+        <Icon name="ChevronLeft" className="size-3.5" aria-hidden />
+        Back
+      </DropdownMenuItem>
+      <DropdownMenuLabel>{label}</DropdownMenuLabel>
+      {children}
+    </>);
+    if (page !== null) return null;
+    return (
+      <DropdownMenuItem onSelect={(event) => { event.preventDefault(); setPage(id); }}>
+        {text}<Icon name="ChevronRight" className={cn("size-3.5", !current && "ml-auto")} aria-hidden />
+      </DropdownMenuItem>
+    );
+  }
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger className={cn(current && "[&>svg:last-child]:ml-0")}>{text}</DropdownMenuSubTrigger>
+      <DropdownMenuPortal>
+        <DropdownMenuSubContent className="w-44" sideOffset={4}>{children}</DropdownMenuSubContent>
+      </DropdownMenuPortal>
+    </DropdownMenuSub>
+  );
+}
+
 function GroupHeader({
   title,
   threads,
@@ -1124,7 +1179,7 @@ function GroupHeader({
         {pinnedMirror ? (
           <Icon name="Pin" aria-hidden className="h-3 w-3 shrink-0" />
         ) : null}
-        <span className="shrink-0">{title}</span>
+        <span className="min-w-0 truncate">{title}</span>
         <span className="shrink-0 opacity-60">{threads.length}</span>
         {unread ? (
           <span

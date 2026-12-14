@@ -9,21 +9,16 @@ import {
   experimental_ThreadStatusGlyph as ThreadStatusGlyph,
   experimental_resolveThreadStatus as resolveThreadStatus,
   experimental_useSidebarThreadSplit,
-  experimental_useThreadRequests,
   useSdk,
   useSidebarThreadDraft,
   useSidebarThreadRowStatus,
   useSidebarThreadShortcut,
 } from "@get-bb/plugin-sdk/app";
-import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
+import type {
+  PluginSidebarThread,
+  PluginThreadActionsInlineItem,
+} from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { formatRelativeTime } from "@/lib/relative-time";
 
@@ -50,6 +45,10 @@ export interface ThreadRowProps {
   projectName: string | null;
   /** Section display name, or null when the thread is unsectioned. */
   sectionName: string | null;
+  /** A compact explanation of the PR state, when it matters to the row. */
+  prReason: string | null;
+  prDraft: boolean;
+  attentionGrouped: boolean;
   /** Indent level: 0 for roots, 1+ for nested children. */
   depth: number;
   active: boolean;
@@ -75,38 +74,14 @@ export interface ThreadRowProps {
   onMoveSection: (threadId: string, sectionId: string | null) => void;
 }
 
-function QuickAction({
-  iconName,
-  label,
-  onClick,
-}: {
-  iconName: string;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      title={label}
-      aria-label={label}
-      className={cn(QUICK_ACTION, "pointer-events-auto")}
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        onClick();
-      }}
-    >
-      <Icon name={iconName} className="h-3.5 w-3.5" />
-    </button>
-  );
-}
-
 function ThreadRowImpl({
   thread,
   provider,
   projectName,
   sectionName,
+  prReason,
+  prDraft,
+  attentionGrouped,
   depth,
   active,
   nowMs,
@@ -127,14 +102,12 @@ function ThreadRowImpl({
   // The host returns null while the app command modifier is not held, so the
   // pill needs no modifier tracking of its own.
   const shortcut = useSidebarThreadShortcut(thread.id);
-  const threadRequests = experimental_useThreadRequests();
-
   const hiddenChildren = childrenCollapsed ? childThreads : [];
   const status = resolveThreadStatus({
     thread,
     hiddenThreads: hiddenChildren,
-    hasUnsubmittedDraft:
-      draft.hasUnsubmittedDraft || (childrenCollapsed && childrenHaveDrafts),
+    // The row's own draft gets its own mark; preserve the rollup of hidden drafts.
+    hasUnsubmittedDraft: childrenCollapsed && childrenHaveDrafts,
     rowStatus,
   });
 
@@ -172,8 +145,48 @@ function ThreadRowImpl({
   const isWorktree = thread.environment?.isWorktree === true;
   const hostName = thread.host?.name ?? null;
   const hasChildren = childThreads.length > 0;
-  const showBranch = display.branch && branch !== null;
-  const showMachine = display.machine && hostName !== null && !showBranch;
+  const secondary =
+    (mirror && sectionName) ||
+    (display.branch && branch) ||
+    (display.machine && hostName) ||
+    null;
+  const showWorktree = Boolean(branch && secondary === branch && isWorktree);
+  const context = [projectName, showWorktree ? `${secondary} (worktree)` : secondary]
+    .filter(Boolean).join(" · ");
+  const metadata = [context, prReason].filter(Boolean).join(" · ");
+  const showPrStatus = Boolean(
+    !thread.isArchived && prReason && !status.rowStatus &&
+    status.indicator === "none",
+  );
+  const flags = [
+    !mirror && thread.isPinned && "Pinned",
+    draft.hasUnsubmittedDraft && "Unsent message draft",
+    prDraft && "Draft pull request",
+    thread.isArchived ? "Archived" : status.label ?? (!prReason && "Idle"),
+  ].filter(Boolean).join(" · ");
+  const sectionActions: PluginThreadActionsInlineItem[] = sections.length ? [{
+    key: "rich-threads/move-section",
+    group: "rich-threads",
+    action: {
+      label: "Move to section",
+      icon: "MoveTo",
+      choices: {
+        items: [
+          { id: "no-section", label: "No section", selected: !thread.sectionId },
+          ...sections.map((section) => ({
+            id: section.id,
+            label: section.name,
+            selected: thread.sectionId === section.id,
+          })),
+        ],
+      },
+      run: ({ value }) => {
+        if (value === undefined) return;
+        const sectionId = value === "no-section" ? null : value;
+        if (sectionId !== thread.sectionId) onMoveSection(thread.id, sectionId);
+      },
+    },
+  }] : [];
 
   const row = editing ? (
     <div className="flex min-w-0 items-center gap-1.5 px-2 py-1.5">
@@ -223,236 +236,116 @@ function ThreadRowImpl({
               "aria-keyshortcuts": shortcut?.ariaKeyshortcuts,
               ...splitProps,
             })}
-        aria-label={thread.displayTitle}
-        aria-expanded={hasChildren ? !childrenCollapsed : undefined}
+        aria-label={[thread.displayTitle, metadata, flags].filter(Boolean).join(". ")}
+        aria-current={active ? "page" : undefined}
+        title={[thread.displayTitle, metadata, flags].filter(Boolean).join("\n")}
         onClick={() => onNavigate()}
         className="absolute inset-0 rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
 
-      <div className="pointer-events-none relative z-10 flex min-w-0 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-1.5">
-          {hasChildren ? (
-            <button
-              type="button"
-              title={childrenCollapsed ? "Expand replies" : "Collapse replies"}
-              aria-label={
-                childrenCollapsed ? "Expand replies" : "Collapse replies"
-              }
-              aria-expanded={!childrenCollapsed}
-              onPointerDown={(event) => event.stopPropagation()}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onToggleChildren(thread.id);
-              }}
-              className="pointer-events-auto inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <Icon
-                name={childrenCollapsed ? "ChevronRight" : "ChevronDown"}
-                className="h-3 w-3"
-              />
-            </button>
-          ) : null}
-          {display.providerIcon ? (
-            <ProviderIcon
-              providerKind="agent"
-              provider={provider ?? { id: thread.providerId }}
-              className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-            />
-          ) : null}
-          <span
-            title={thread.displayTitle}
-            className="min-w-0 flex-1 truncate text-sm leading-5 text-foreground"
-          >
-            <ThreadTitle threadId={thread.id} />
-          </span>
-          {thread.isPinned ? (
-            <Icon
-              name="Pin"
-              aria-hidden
-              className="h-3 w-3 shrink-0 text-muted-foreground"
-            />
-          ) : null}
-          {thread.isArchived ? (
-            <Icon
-              name="Archive"
-              aria-hidden
-              className="h-3 w-3 shrink-0 text-muted-foreground"
-            />
-          ) : null}
-          {childrenCollapsed && childThreads.length > 0 ? (
-            <span
-              title={`${childThreads.length} hidden replies`}
-              className="shrink-0 rounded bg-muted px-1 text-[10px] leading-4 text-muted-foreground"
-            >
-              +{childThreads.length}
-            </span>
-          ) : null}
-          {shortcut ? (
-            <span className="shrink-0 rounded bg-muted px-1 font-mono text-[10px] leading-4 text-muted-foreground">
-              {shortcut.label}
-            </span>
-          ) : null}
-          <span className="ml-auto flex shrink-0 items-center gap-1">
-            <span className="flex items-center gap-1 opacity-0 transition-opacity group-hover/row:opacity-100 [@media(hover:none)]:hidden">
-              {thread.isPinned ? (
-                <QuickAction
-                  iconName="PinOff"
-                  label="Unpin"
-                  onClick={() => void sdk.threads.unpin({ threadId: thread.id })}
-                />
-              ) : (
-                <QuickAction
-                  iconName="Pin"
-                  label="Pin"
-                  onClick={() => void sdk.threads.pin({ threadId: thread.id })}
-                />
-              )}
-              {thread.isUnread ? (
-                <QuickAction
-                  iconName="CircleCheck"
-                  label="Mark read"
-                  onClick={() =>
-                    void sdk.threads.markRead({ threadId: thread.id })
-                  }
-                />
-              ) : (
-                <QuickAction
-                  iconName="Mail"
-                  label="Mark unread"
-                  onClick={() =>
-                    void sdk.threads.markUnread({ threadId: thread.id })
-                  }
-                />
-              )}
-              <QuickAction
-                iconName="Archive"
-                label="Archive"
-                onClick={() => void threadRequests.requestArchive([thread.id])}
-              />
-              {sections.length > 0 ? (
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    title="Move to section"
-                    aria-label="Move to section"
-                    className={cn(QUICK_ACTION, "pointer-events-auto")}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                    }}
-                  >
-                    <Icon name="MoveTo" className="h-3.5 w-3.5" />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" side="bottom">
-                    {thread.sectionId ? (
-                      <DropdownMenuItem
-                        onSelect={() => onMoveSection(thread.id, null)}
-                      >
-                        <Icon name="X" className="h-3.5 w-3.5" />
-                        No section
-                      </DropdownMenuItem>
-                    ) : null}
-                    {thread.sectionId ? <DropdownMenuSeparator /> : null}
-                    {sections.map((section) => (
-                      <DropdownMenuItem
-                        key={section.id}
-                        onSelect={() => onMoveSection(thread.id, section.id)}
-                      >
-                        <Icon name="ListTodo" className="h-3.5 w-3.5" />
-                        <span className="min-w-0 truncate">{section.name}</span>
-                        {thread.sectionId === section.id ? (
-                          <Icon name="Check" className="ml-auto h-3.5 w-3.5" />
-                        ) : null}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              ) : null}
-            </span>
-            <span className="pointer-events-auto opacity-0 transition-opacity group-hover/row:opacity-100 [@media(hover:none)]:opacity-100">
-              <ThreadActionsMenu
-                thread={thread}
-                requestRename={startRename}
-                side="bottom"
-                align="end"
-                trigger={(props) => (
-                  <button
-                    {...props}
-                    className={cn(
-                      QUICK_ACTION,
-                      "pointer-events-auto",
-                      props.className,
-                    )}
-                    title="Thread actions"
-                    aria-label="Thread actions"
-                    onPointerDown={(event) => {
-                      // Compose with the host's handler instead of replacing
-                      // it: that one opens the menu.
-                      props.onPointerDown?.(event);
-                      event.stopPropagation();
-                    }}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                    }}
-                  >
-                    <Icon name="MoreHorizontal" className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              />
-            </span>
-            {display.time ? (
-              <span className="text-[10px] leading-5 text-muted-foreground tabular-nums">
-                {formatRelativeTime(thread.latestAttentionAt, nowMs)}
-              </span>
-            ) : null}
+      <div className="pointer-events-none relative z-10 grid min-w-0 grid-cols-[1rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5">
+        <span className="flex h-5 items-center justify-center" aria-hidden>
+          {showPrStatus ? (
+            <Icon name="GitPullRequest" className="h-3.5 w-3.5 text-muted-foreground" />
+          ) : status.indicator !== "none" || status.rowStatus || thread.isArchived ? (
             <ThreadStatusGlyph
               indicator={status.indicator}
               archived={thread.isArchived}
               rowStatus={status.rowStatus}
               size="compact"
             />
+          ) : (
+            <span className="size-1.5 rounded-full border border-muted-foreground/50" />
+          )}
+        </span>
+        <div className="flex min-w-0 items-center gap-1.5">
+          {hasChildren ? (
+            <button
+              type="button"
+              title={childrenCollapsed ? "Expand replies" : "Collapse replies"}
+              aria-label={childrenCollapsed ? "Expand replies" : "Collapse replies"}
+              aria-expanded={!childrenCollapsed}
+              onClick={() => onToggleChildren(thread.id)}
+              className={cn(QUICK_ACTION, "pointer-events-auto size-4")}
+            >
+              <Icon name={childrenCollapsed ? "ChevronRight" : "ChevronDown"} className="size-3" aria-hidden />
+            </button>
+          ) : null}
+          <span className="min-w-0 flex-1 truncate text-sm leading-5 text-foreground">
+            <ThreadTitle threadId={thread.id} />
           </span>
-        </span>
-        <span className="flex min-w-0 items-center gap-1 text-[11px] leading-4 text-muted-foreground">
-          {projectName ? (
-            <span className="min-w-0 truncate">{projectName}</span>
+          {!mirror && thread.isPinned ? (
+            <Icon name="Pin" aria-hidden className="size-3 shrink-0 text-muted-foreground" />
           ) : null}
-          {showBranch && branch ? (
-            <>
-              {projectName ? <span className="shrink-0">·</span> : null}
-              <Icon name="GitBranch" className="h-3 w-3 shrink-0" />
-              <span className="min-w-0 truncate">{branch}</span>
-              {isWorktree ? (
-                <span className="shrink-0 opacity-60">(wt)</span>
-              ) : null}
-            </>
+          {draft.hasUnsubmittedDraft ? (
+            <Icon name="Edit" aria-hidden className="size-3 shrink-0 text-muted-foreground" />
           ) : null}
-          {showMachine && hostName ? (
-            <>
-              {projectName ? <span className="shrink-0">·</span> : null}
-              <Icon name="Laptop" className="h-3 w-3 shrink-0" />
-              <span className="min-w-0 truncate">{hostName}</span>
-            </>
+          {prDraft ? (
+            <Icon name="GitPullRequestDraft" aria-hidden className="size-3 shrink-0 text-muted-foreground" />
           ) : null}
-          {/* In the Pinned shortcut the section is the missing context: the
-              row is far from the group it lives in. */}
-          {mirror && sectionName ? (
-            <>
-              <span className="shrink-0">·</span>
-              <Icon name="ListTodo" className="h-3 w-3 shrink-0" />
-              <span className="min-w-0 truncate">{sectionName}</span>
-            </>
+          {childrenCollapsed && hasChildren ? (
+            <span className="shrink-0 text-[10px] text-muted-foreground">+{childThreads.length}</span>
           ) : null}
-          {display.badges ? <ThreadRowMetadata thread={thread} /> : null}
-        </span>
+          {!mirror && shortcut ? (
+            <span className="shrink-0 rounded bg-muted px-1 font-mono text-[10px] leading-4 text-muted-foreground">
+              {shortcut.label}
+            </span>
+          ) : null}
+          {display.badges ? (
+            <div className="max-w-[4.5rem] shrink-0 overflow-hidden whitespace-nowrap empty:hidden">
+              <ThreadRowMetadata thread={thread} />
+            </div>
+          ) : null}
+          {display.time ? (
+            <span className="w-[3ch] shrink-0 text-right text-[11px] leading-5 text-muted-foreground tabular-nums">
+              {formatRelativeTime(thread.latestAttentionAt, nowMs)}
+            </span>
+          ) : null}
+          <ThreadActionsMenu
+            thread={thread}
+            inline={sectionActions}
+            requestRename={startRename}
+            side="bottom"
+            align="end"
+            trigger={({ className, ...props }) => (
+              <button
+                {...props}
+                type="button"
+                className={cn(
+                  QUICK_ACTION,
+                  className,
+                  "pointer-events-none opacity-0 group-hover/row:pointer-events-auto group-hover/row:opacity-100 group-focus-within/row:pointer-events-auto group-focus-within/row:opacity-100 aria-expanded:pointer-events-auto aria-expanded:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
+                )}
+                title="Thread actions"
+                aria-label="Thread actions"
+              >
+                <Icon name="MoreHorizontal" className="size-3.5" aria-hidden />
+              </button>
+            )}
+          />
+        </div>
+        {metadata || (display.providerIcon && provider) ? (
+          <div className="col-start-2 flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-muted-foreground">
+            {display.providerIcon && provider ? (
+              <ProviderIcon providerKind="agent" provider={provider} className="size-3 shrink-0 opacity-70" />
+            ) : null}
+            {prReason && attentionGrouped && !mirror ? (
+              <span className="max-w-[55%] shrink-0 truncate">{prReason}</span>
+            ) : null}
+            <span className="min-w-0 truncate">{attentionGrouped && prReason ? context : metadata}</span>
+          </div>
+        ) : null}
       </div>
     </div>
   );
 
   return (
-    <ThreadActionsContextMenu thread={thread} disabled={editing}>
+    <ThreadActionsContextMenu
+      thread={thread}
+      disabled={editing}
+      inline={sectionActions}
+      requestRename={startRename}
+    >
       {row}
     </ThreadActionsContextMenu>
   );

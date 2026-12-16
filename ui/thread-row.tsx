@@ -361,7 +361,7 @@ function ThreadRowImpl({
             )}
           />
         </div>
-        {metadata || (display.providerIcon && provider) || parentLink || remoteChildren.length > 0 ? (
+        {metadata || (display.providerIcon && provider) ? (
           <div className="col-start-2 flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-muted-foreground">
             {display.providerIcon && provider ? (
               <ProviderIcon providerKind="agent" provider={provider} className="size-3 shrink-0 opacity-70" />
@@ -370,23 +370,20 @@ function ThreadRowImpl({
               <span className="max-w-[55%] shrink-0 truncate">{prReason}</span>
             ) : null}
             <span className="min-w-0 truncate">{attentionGrouped && prReason ? context : metadata}</span>
+          </div>
+        ) : null}
+        {parentLink || remoteChildren.length > 0 ? (
+          <div className="col-start-2 flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-muted-foreground">
             {parentLink ? (
-              // A sibling of the row link, not a child of it: the overlay
-              // anchor stays the only target that opens this thread.
-              <span className="pointer-events-auto flex min-w-0 shrink items-center gap-1.5">
-                {metadata || (attentionGrouped && prReason) ? (
-                  <span aria-hidden>·</span>
-                ) : null}
-                <a
-                  href={parentLink.href}
-                  onClick={() => onNavigate()}
-                  title={`Open parent thread: ${parentLink.title}`}
-                  className="flex min-w-0 items-center gap-1 rounded-sm hover:text-foreground hover:underline focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <span className="shrink-0">Child of</span>
-                  <span className="min-w-0 truncate">{parentLink.title}</span>
-                </a>
-              </span>
+              <a
+                href={parentLink.href}
+                onClick={() => onNavigate()}
+                title={`Open parent thread: ${parentLink.title}`}
+                className="pointer-events-auto flex min-w-0 flex-1 items-center gap-1 rounded-sm hover:text-foreground hover:underline focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <span className="shrink-0">Child of</span>
+                <span className="min-w-0 truncate">{parentLink.title}</span>
+              </a>
             ) : null}
             {remoteChildren.length > 0 ? (
               <DropdownMenu>

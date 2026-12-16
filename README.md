@@ -33,10 +33,10 @@ Above the rows:
   by filters, New section, and Mark All as Read.
 
 **Parent and child across groups.** A child listed in a different group than
-its parent keeps its single row there and shows a quiet `Child of <title>` link
-on its second line when the parent is known. The parent shows `↳ N elsewhere`
-for its direct children listed in other groups (filtered, hidden, or unloaded
-children are not counted). That control opens a small menu; choosing a child
+its parent keeps its single row there and shows a `Child of <title>` link
+below its workspace details when the parent is known. The parent shows
+`↳ N elsewhere` for its direct children listed in other groups (filtered,
+hidden, or unloaded children are not counted). Choosing a child from that menu
 expands its group if needed, scrolls to its real row, and focuses it. The
 Pinned copy carries neither, so relations are only drawn on the real rows.
 

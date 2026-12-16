@@ -19,7 +19,19 @@ import type {
   PluginThreadActionsInlineItem,
 } from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import {
+  pluralChildren,
+  type ParentLink,
+  type RemoteChild,
+} from "@/lib/thread-hierarchy";
 import { formatRelativeTime } from "@/lib/relative-time";
 
 const QUICK_ACTION =
@@ -69,9 +81,21 @@ export interface ThreadRowProps {
    * the single navigation target for that thread.
    */
   mirror: boolean;
+  /**
+   * The parent of a child listed apart from it, when that parent is known.
+   * Null when the child is nested under it, the parent is unknown, or this is
+   * the Pinned copy.
+   */
+  parentLink: ParentLink | null;
+  /** Direct children listed in other groups, in display order. */
+  remoteChildren: readonly RemoteChild[];
+  /** Briefly marks the row a "find the child" action just scrolled to. */
+  revealed: boolean;
   onNavigate: () => void;
   onToggleChildren: (threadId: string) => void;
   onMoveSection: (threadId: string, sectionId: string | null) => void;
+  /** Scroll to and focus a thread's real row. */
+  onRevealThread: (threadId: string) => void;
 }
 
 function ThreadRowImpl({
@@ -91,9 +115,13 @@ function ThreadRowImpl({
   childrenHaveDrafts,
   sections,
   mirror,
+  parentLink,
+  remoteChildren,
+  revealed,
   onNavigate,
   onToggleChildren,
   onMoveSection,
+  onRevealThread,
 }: ThreadRowProps) {
   const sdk = useSdk();
   const { splitProps } = experimental_useSidebarThreadSplit(thread.id);
@@ -114,6 +142,9 @@ function ThreadRowImpl({
   const [editing, setEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const finishing = useRef(false);
+  // Set when a menu choice moves focus to another row, so closing the menu
+  // does not hand focus back to this row's trigger.
+  const revealing = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   // The raw title keeps `@thread:`/`@project:` mentions; `displayTitle` has
   // them already resolved, so editing from it would flatten them on save.
@@ -158,6 +189,11 @@ function ThreadRowImpl({
     !thread.isArchived && prReason && !status.rowStatus &&
     status.indicator === "none",
   );
+  const relations = [
+    parentLink && `Child of ${parentLink.title}`,
+    remoteChildren.length > 0 &&
+      `${pluralChildren(remoteChildren.length)} in other groups`,
+  ].filter(Boolean).join(". ");
   const flags = [
     !mirror && thread.isPinned && "Pinned",
     draft.hasUnsubmittedDraft && "Unsent message draft",
@@ -217,6 +253,7 @@ function ThreadRowImpl({
         "group/row relative flex min-w-0 flex-col gap-0.5 rounded-md px-2 py-1.5",
         "hover:bg-accent",
         active && "bg-accent",
+        revealed && "ring-1 ring-ring",
         depth > 0 && "border-l border-border",
       )}
       style={depth > 0 ? { marginLeft: depth * 16 } : undefined}
@@ -236,9 +273,9 @@ function ThreadRowImpl({
               "aria-keyshortcuts": shortcut?.ariaKeyshortcuts,
               ...splitProps,
             })}
-        aria-label={[thread.displayTitle, metadata, flags].filter(Boolean).join(". ")}
+        aria-label={[thread.displayTitle, metadata, relations, flags].filter(Boolean).join(". ")}
         aria-current={active ? "page" : undefined}
-        title={[thread.displayTitle, metadata, flags].filter(Boolean).join("\n")}
+        title={[thread.displayTitle, metadata, relations, flags].filter(Boolean).join("\n")}
         onClick={() => onNavigate()}
         className="absolute inset-0 rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
@@ -324,7 +361,7 @@ function ThreadRowImpl({
             )}
           />
         </div>
-        {metadata || (display.providerIcon && provider) ? (
+        {metadata || (display.providerIcon && provider) || parentLink || remoteChildren.length > 0 ? (
           <div className="col-start-2 flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-muted-foreground">
             {display.providerIcon && provider ? (
               <ProviderIcon providerKind="agent" provider={provider} className="size-3 shrink-0 opacity-70" />
@@ -333,6 +370,64 @@ function ThreadRowImpl({
               <span className="max-w-[55%] shrink-0 truncate">{prReason}</span>
             ) : null}
             <span className="min-w-0 truncate">{attentionGrouped && prReason ? context : metadata}</span>
+            {parentLink ? (
+              // A sibling of the row link, not a child of it: the overlay
+              // anchor stays the only target that opens this thread.
+              <span className="pointer-events-auto flex min-w-0 shrink items-center gap-1.5">
+                {metadata || (attentionGrouped && prReason) ? (
+                  <span aria-hidden>·</span>
+                ) : null}
+                <a
+                  href={parentLink.href}
+                  onClick={() => onNavigate()}
+                  title={`Open parent thread: ${parentLink.title}`}
+                  className="flex min-w-0 items-center gap-1 rounded-sm hover:text-foreground hover:underline focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <span className="shrink-0">Child of</span>
+                  <span className="min-w-0 truncate">{parentLink.title}</span>
+                </a>
+              </span>
+            ) : null}
+            {remoteChildren.length > 0 ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  title={`${pluralChildren(remoteChildren.length)} in other groups`}
+                  aria-label={`${pluralChildren(remoteChildren.length)} in other groups. Find`}
+                  className="pointer-events-auto ml-auto inline-flex shrink-0 items-center gap-0.5 rounded-sm px-1 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-expanded:bg-accent aria-expanded:text-foreground"
+                >
+                  <span aria-hidden>↳</span>
+                  <span className="tabular-nums">{remoteChildren.length}</span>
+                  <span>elsewhere</span>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="start"
+                  side="bottom"
+                  mobileTitle="Child threads in other groups"
+                  className="w-64 max-w-[90vw]"
+                  onCloseAutoFocus={(event) => {
+                    if (!revealing.current) return;
+                    revealing.current = false;
+                    event.preventDefault();
+                  }}
+                >
+                  <DropdownMenuLabel>Child threads in other groups</DropdownMenuLabel>
+                  {remoteChildren.map((child) => (
+                    <DropdownMenuItem
+                      key={child.id}
+                      onSelect={() => {
+                        revealing.current = true;
+                        onRevealThread(child.id);
+                      }}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{child.title}</span>
+                      <span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground">
+                        {child.groupTitle}
+                      </span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
           </div>
         ) : null}
       </div>

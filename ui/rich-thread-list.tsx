@@ -43,6 +43,11 @@ import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport
 import { cn } from "@/lib/utils";
 import { useLocalState } from "@/lib/persistent-state";
 import { startOfDay } from "@/lib/relative-time";
+import {
+  computeHierarchy,
+  hierarchyForRow,
+  revealTargets,
+} from "@/lib/thread-hierarchy";
 import { ThreadRow } from "./thread-row";
 import type { ProviderRecord } from "./thread-row";
 
@@ -110,6 +115,7 @@ const TIME_BUCKETS: { key: string; title: string; within: (ms: number) => boolea
   { key: "older", title: "Older", within: () => true },
 ];
 
+const NO_CHILDREN: readonly never[] = [];
 const UNSECTIONED_KEY = "section:none";
 const PINNED_KEY = "pinned";
 
@@ -368,6 +374,10 @@ export function RichThreadList({
   const [creatingSection, setCreatingSection] = useState(false);
   const [sectionError, setSectionError] = useState<string | null>(null);
   const [toolbarHeight, setToolbarHeight] = useState(0);
+  // `nonce` makes choosing the same child twice re-run the focus step.
+  const [reveal, setReveal] = useState<{ id: string; nonce: number } | null>(null);
+  const revealId = reveal?.id ?? null;
+  const pendingFocusId = useRef<string | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -519,6 +529,19 @@ export function RichThreadList({
       return { key: `time:${bucket.key}`, title: bucket.title, compose: null };
     },
     [grouping, projects, sectionNames, prAttentionById, navigate],
+  );
+
+  // Parent/child context across groups. It only annotates rows: nesting and
+  // grouping stay exactly as computed per thread below.
+  const hierarchy = useMemo(
+    () =>
+      computeHierarchy({
+        known: threads,
+        visible,
+        groupOf: groupKeyOf,
+        compare: byOrder,
+      }),
+    [threads, visible, groupKeyOf, byOrder],
   );
 
   const rows = useMemo<Row[]>(() => {
@@ -766,6 +789,67 @@ export function RichThreadList({
     [setCollapsedParents],
   );
 
+  // "Find" on a parent: open whatever hides the child's real row, scroll to it
+  // and move focus there. The row is never duplicated; the child keeps its one
+  // listing in its own group.
+  const revealThread = useCallback(
+    (threadId: string) => {
+      const target = revealTargets({ threadId, visible, groupOf: groupKeyOf });
+      if (!target) return;
+      setCollapsedGroups((previous) =>
+        previous.includes(target.groupKey)
+          ? previous.filter((key) => key !== target.groupKey)
+          : previous,
+      );
+      if (target.ancestorIds.length > 0) {
+        setCollapsedParents((previous) =>
+          previous.some((id) => target.ancestorIds.includes(id))
+            ? previous.filter((id) => !target.ancestorIds.includes(id))
+            : previous,
+        );
+      }
+      pendingFocusId.current = threadId;
+      setReveal((previous) => ({ id: threadId, nonce: (previous?.nonce ?? 0) + 1 }));
+    },
+    [visible, groupKeyOf, setCollapsedGroups, setCollapsedParents],
+  );
+
+  useEffect(() => {
+    if (!revealId) return;
+    const timer = window.setTimeout(() => setReveal(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [reveal, revealId]);
+
+  useEffect(() => {
+    const id = pendingFocusId.current;
+    if (!id) return;
+    const index = rows.findIndex(
+      (row) => row.kind === "thread" && !row.mirror && row.thread.id === id,
+    );
+    if (index < 0) {
+      pendingFocusId.current = null;
+      return;
+    }
+    virtualizer.scrollToIndex(index, { align: "center" });
+    // The row mounts after the virtualizer scrolls; give it a few frames.
+    let frames = 0;
+    let frame = 0;
+    const focusRow = () => {
+      const link = document.querySelector<HTMLElement>(
+        `a[data-sidebar-thread-id="${CSS.escape(id)}"]`,
+      );
+      if (link) {
+        link.focus();
+        pendingFocusId.current = null;
+        return;
+      }
+      if (++frames < 20) frame = requestAnimationFrame(focusRow);
+      else pendingFocusId.current = null;
+    };
+    frame = requestAnimationFrame(focusRow);
+    return () => cancelAnimationFrame(frame);
+  }, [rows, reveal, virtualizer]);
+
   const moveSection = useCallback(
     (threadId: string, sectionId: string | null) => {
       void sdk.threads.update({ threadId, sectionId });
@@ -981,6 +1065,10 @@ export function RichThreadList({
               const environmentId = row.kind === "thread" ? row.thread.environment?.id : null;
               const pr = environmentId ? pullRequests?.[environmentId] : undefined;
               const pullRequest = pr?.outcome === "available" ? pr.pullRequest : null;
+              const relations =
+                row.kind === "thread"
+                  ? hierarchyForRow(hierarchy, row.thread.id, row.mirror)
+                  : null;
               return (
                 <div
                   key={item.key}
@@ -1031,9 +1119,13 @@ export function RichThreadList({
                       childrenHaveDrafts={row.childrenHaveDrafts}
                       sections={sidebar.sections}
                       mirror={row.mirror}
+                      parentLink={relations?.parent ?? null}
+                      remoteChildren={relations?.remoteChildren ?? NO_CHILDREN}
+                      revealed={!row.mirror && row.thread.id === revealId}
                       onNavigate={onNavigate}
                       onToggleChildren={toggleChildren}
                       onMoveSection={moveSection}
+                      onRevealThread={revealThread}
                     />
                   )}
                 </div>

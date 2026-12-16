@@ -32,6 +32,14 @@ Above the rows:
 - A **View options** menu with Grouping, Ordering, and Show submenus, followed
   by filters, New section, and Mark All as Read.
 
+**Parent and child across groups.** A child listed in a different group than
+its parent keeps its single row there and shows a quiet `Child of <title>` link
+on its second line when the parent is known. The parent shows `↳ N elsewhere`
+for its direct children listed in other groups (filtered, hidden, or unloaded
+children are not counted). That control opens a small menu; choosing a child
+expands its group if needed, scrolls to its real row, and focuses it. The
+Pinned copy carries neither, so relations are only drawn on the real rows.
+
 Group headers collapse (state persists per window) and show a count plus
 unread/working indicators, counting nested threads too. A thread nests under
 its parent only when both land in the same group; otherwise it becomes a root
